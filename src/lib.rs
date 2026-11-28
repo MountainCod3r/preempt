@@ -1,0 +1,49 @@
+//! # Preempt
+//!
+//! A preemptible, resumable LLM inference runtime, structured like a small
+//! real-time operating system.
+//!
+//! The core abstraction is the [`Session`]: a generation expressed as a
+//! resumable continuation rather than a running function. Driving a session via
+//! [`Session::run`] polls a [`Control`] token once per transformer layer, so a
+//! higher-priority interrupt can preempt the generation at a bounded point and
+//! it can later resume with its attention state (the KV cache) fully intact.
+//!
+//! ```
+//! use preempt::*;
+//!
+//! let backend = DummyBackend::new(4, 16, 8, 8);
+//! let mut session = Session::new(0, backend, vec![1, 2, 3], SessionConfig {
+//!     max_new_tokens: 8,
+//!     temperature: 0.0,
+//!     seed: 42,
+//! });
+//!
+//! let control = Control::new();
+//! loop {
+//!     match session.run(&control, TimeBudget::none()) {
+//!         Yield::Token { id } => println!("token {id}"),
+//!         Yield::Finished => break,
+//!         Yield::Preempted => { /* handle interrupt, then resume */ }
+//!         _ => {}
+//!     }
+//! }
+//! ```
+//!
+//! See the crate-level design document (`DESIGN.md`) for the full architecture,
+//! `docs/scheduling.md` for the scheduling model, and `docs/kv-cache.md` for the
+//! paged KV cache and copy-on-write fork.
+
+pub mod backend;
+pub mod control;
+pub mod dummy;
+pub mod kv;
+pub mod scheduler;
+pub mod session;
+
+pub use backend::{Backend, Tensor};
+pub use control::{Control, Interrupt, InterruptQueue, TimeBudget};
+pub use dummy::DummyBackend;
+pub use kv::{KvHandle, BLOCK_TOKENS};
+pub use scheduler::Scheduler;
+pub use session::{DecodeState, Rng, Session, SessionConfig, SessionId, Yield};

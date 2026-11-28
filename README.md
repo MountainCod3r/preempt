@@ -1,0 +1,71 @@
+# Preempt
+
+A preemptible, resumable LLM inference runtime in Rust, structured like a small
+real-time operating system.
+
+The core idea: an LLM generation should be a **task**, not a function call. When a
+higher-priority event arrives — a sensor interrupt, a user pressing *stop*, a tool
+result, a steering request — the runtime should:
+
+1. **pause** the generation at a bounded point (a transformer layer boundary),
+2. **handle** the interrupt immediately, and
+3. **resume** with the attention state fully intact, recomputing nothing.
+
+This is exactly how an RTOS treats a hardware interrupt, with the KV cache
+playing the role of the register file.
+
+## Key properties
+
+- **Bounded preemption latency** — interrupts are observed once per *layer*
+  (~sub-ms to few-ms), not once per token.
+- **Zero-loss resume** — pausing never recomputes past work; the KV cache is
+  *held*, not rebuilt.
+- **Backend-agnostic core** — scheduling and preemption are independent of the
+  compute backend (`Backend` trait; `std`-only core).
+
+## Reading order
+
+1. [`DESIGN.md`](DESIGN.md) — the architecture and the core arguments.
+2. [`docs/scheduling.md`](docs/scheduling.md) — priorities, deadlines, priority inheritance.
+3. [`docs/kv-cache.md`](docs/kv-cache.md) — paged KV cache and fork-on-write branching.
+
+## Quick start
+
+```bash
+cargo test          # proves preempt+resume preserves state & output
+```
+
+```rust
+use preempt::*;
+
+// 1. A backend executes the actual math (here: a deterministic stub).
+let backend = DummyBackend::new(/* n_layers */ 4, /* hidden */ 16, /* kv_dim */ 8, /* vocab */ 8);
+
+// 2. A session is a resumable generation.
+let mut session = Session::new(0, backend, vec![1, 2, 3], SessionConfig {
+    max_new_tokens: 8,
+    temperature: 0.0,
+    seed: 42,
+});
+
+// 3. Drive it; it can be preempted and resumed at any layer boundary.
+let control = Control::new();
+loop {
+    match session.run(&control, TimeBudget::none()) {
+        Yield::Token { id } => println!("token {id}"),
+        Yield::Preempted => { /* handle interrupt, then resume */ }
+        Yield::Finished => break,
+        _ => {}
+    }
+}
+```
+
+## Status
+
+Prototype: resumable decode loop, control token, scheduler, paged KV cache with
+copy-on-write fork, and a deterministic reference backend. See the roadmap in
+[`DESIGN.md`](DESIGN.md#10-roadmap).
+
+## License
+
+MIT OR Apache-2.0.

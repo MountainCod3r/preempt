@@ -1,0 +1,15 @@
+[package]
+name = "preempt"
+version = "0.1.0"
+edition = "2021"
+description = "A preemptible, resumable LLM inference runtime with RTOS-style scheduling"
+license = "MIT OR Apache-2.0"
+keywords = ["llm", "inference", "rtos", "scheduler", "preemption"]
+categories = ["concurrency", "science"]
+
+[dependencies]
+# Intentionally empty: the core is backend-agnostic and std-only.
+# Real compute plugs in behind the `Backend` trait (candle, CUDA, etc.).
+
+[profile.release]
+lto = "thin"
