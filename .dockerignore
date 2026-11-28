@@ -1,0 +1,10 @@
+# Build artifacts (large; never send to the Docker build context)
+target/
+
+# Version control
+.git/
+.gitignore
+
+# Documentation (not needed to build)
+*.md
+docs/

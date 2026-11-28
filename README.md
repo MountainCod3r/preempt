@@ -63,6 +63,22 @@ loop {
 }
 ```
 
+## Docker
+
+A multi-stage image builds the crate, runs the test suite, and ships a minimal
+runtime with the measurement runner.
+
+```bash
+docker build -t preempt .                    # build the runtime image
+docker run --rm preempt                      # run the latency measurement (default config)
+docker run --rm preempt 512 8 8 32000 500 1 4096   # custom: hidden layers heads vocab samples interval chunk
+docker build --target test -t preempt:test . # build AND run the full test suite (fails on failure)
+```
+
+For a GPU station, once a CUDA backend lands: base the builder on a CUDA devel
+image, pass `--build-arg FEATURES="candle,cuda"`, base the runtime on a CUDA
+runtime image, and run with `--gpus all`.
+
 ## Status
 
 Resumable decode loop, control token, scheduler, paged KV cache with copy-on-write
