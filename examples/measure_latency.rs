@@ -12,7 +12,7 @@
 //!
 //! Usage:
 //!   cargo run --release --example measure_latency --features candle \
-//!     [hidden] [n_layers] [n_heads] [vocab] [samples] [interval_ms]
+//!     [hidden] [n_layers] [n_heads] [vocab] [samples] [interval_ms] [lm_head_chunk]
 
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -57,12 +57,15 @@ fn main() {
     let vocab = get(4, 32000);
     let samples = get(5, 500);
     let interval_ms = get(6, 1);
+    let chunk = get(7, 4096); // lm_head chunk size; 0 = monolithic (no chunking)
 
     println!("== preempt: candle backend (CPU) ==");
-    println!("config: hidden={hidden} n_layers={n_layers} n_heads={n_heads} vocab={vocab}");
+    println!("config: hidden={hidden} n_layers={n_layers} n_heads={n_heads} vocab={vocab} lm_head_chunk={chunk}");
     println!("interrupts: {samples} at {interval_ms}ms intervals\n");
 
-    let backend = CandleBackend::new(CandleConfig::new(n_layers, hidden, n_heads, vocab));
+    let mut cfg = CandleConfig::new(n_layers, hidden, n_heads, vocab);
+    cfg.logits_chunk_size = chunk;
+    let backend = CandleBackend::new(cfg);
     let mut session = Session::new(
         0,
         backend,
@@ -73,6 +76,39 @@ fn main() {
             seed: 0,
         },
     );
+
+    // `interval_ms == 0` selects a clean mode: no interrupt thread, just the
+    // step-time (poll-interval) distribution of a pure decode. This isolates the
+    // compute from the interrupt thread's scheduling noise.
+    if interval_ms == 0 {
+        let mut step_times: Vec<f64> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while step_times.len() < 5000 && Instant::now() < deadline {
+            let t0 = Instant::now();
+            let y = session.step();
+            step_times.push(t0.elapsed().as_secs_f64());
+            if matches!(y, Yield::Finished) {
+                break;
+            }
+        }
+        let layer_times: Vec<f64> = session
+            .backend()
+            .layer_times()
+            .iter()
+            .map(|d| d.as_secs_f64())
+            .collect();
+        let logits_times: Vec<f64> = session
+            .backend()
+            .logits_times()
+            .iter()
+            .map(|d| d.as_secs_f64())
+            .collect();
+        println!("pure-decode step-time distribution (no interrupt thread):");
+        print_stats("layer time", &layer_times);
+        print_stats("lm_head chunk time", &logits_times);
+        print_stats("step time", &step_times);
+        return;
+    }
 
     let ctl = Arc::new(Control::new());
     let fire_t: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));

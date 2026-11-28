@@ -6,15 +6,15 @@
 //! core only ever sees control state: which layer to run next, the logits to
 //! sample, and the RNG.
 //!
-//! This is the design that lets a real backend (candle/CUDA) keep tensors on
-//! device without copying through a host buffer at every layer boundary, while
-//! the core remains `std`-only.
+//! The logits computation is exposed in *chunks* so that a single large `lm_head`
+//! matmul can be interrupted: the session polls between chunks, tightening the
+//! worst-case preemption latency from "one `lm_head`" down to "one chunk".
 
 pub trait Backend {
     /// Number of transformer layers.
     fn n_layers(&self) -> usize;
 
-    /// Vocabulary size (the length of the logits vector).
+    /// Vocabulary size (the length of the assembled logits vector).
     fn vocab(&self) -> usize;
 
     /// Begin the forward pass for `token` at absolute position `pos`, setting
@@ -31,6 +31,16 @@ pub trait Backend {
     /// was the final layer.
     fn run_layer(&mut self, layer: usize) -> bool;
 
-    /// Logits (length [`Backend::vocab`]) for the completed forward pass.
-    fn logits(&self) -> Vec<f32>;
+    /// Number of chunks the logits computation is split into (`>= 1`).
+    ///
+    /// Chunking the `lm_head` along the vocabulary dimension adds poll points
+    /// *inside* the largest matmul of a decode step. A backend that does not
+    /// want this returns `1`.
+    fn logits_chunks(&self) -> usize;
+
+    /// Compute chunk `i` of the logits, covering vocabulary indices
+    /// `[i*cs, min((i+1)*cs, vocab))` where `cs = ceil(vocab / logits_chunks())`.
+    /// Chunks tile the vocabulary exactly, so concatenating them reconstructs
+    /// the full logits vector.
+    fn logits_chunk(&self, i: usize) -> Vec<f32>;
 }

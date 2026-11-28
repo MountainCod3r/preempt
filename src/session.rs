@@ -57,15 +57,18 @@ pub struct SessionConfig {
 ///
 /// Note what is *not* here: the residual and the KV cache. They live inside the
 /// backend, which is owned by the session. The context switch therefore records
-/// only a layer index, a position, and an RNG — everything heavy stays put.
+/// only a layer index, a position, an RNG, and (while finalizing) a chunk index
+/// plus the partially-assembled logits — everything heavy stays put.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecodeState {
     /// About to begin the forward pass for `seq[pos]`.
     Embed,
     /// Mid-token: `layer` is the next layer to run.
     InToken { layer: usize },
-    /// Last layer done; about to compute logits from the final residual.
-    Finalize,
+    /// Last layer done; computing logits in chunks. `chunk` is the next chunk to
+    /// compute, `logits` holds the chunks already assembled. This is the poll
+    /// point *inside* the `lm_head` matmul.
+    Finalize { chunk: usize, logits: Vec<f32> },
     /// Logits ready to sample.
     Sampling { logits: Vec<f32>, rng: Rng },
     Finished,
@@ -213,7 +216,10 @@ impl<B: Backend> Session<B> {
                     self.state = if self.pos < self.seq.len() {
                         DecodeState::Embed
                     } else {
-                        DecodeState::Finalize
+                        DecodeState::Finalize {
+                            chunk: 0,
+                            logits: Vec::new(),
+                        }
                     };
                 } else {
                     self.state = DecodeState::InToken { layer: layer + 1 };
@@ -221,12 +227,19 @@ impl<B: Backend> Session<B> {
                 Yield::Continue
             }
 
-            DecodeState::Finalize => {
-                let logits = self.backend.logits();
-                self.state = DecodeState::Sampling {
-                    logits,
-                    rng: self.rng.clone(),
-                };
+            DecodeState::Finalize { chunk, mut logits } => {
+                logits.extend_from_slice(&self.backend.logits_chunk(chunk));
+                if chunk + 1 >= self.backend.logits_chunks() {
+                    self.state = DecodeState::Sampling {
+                        logits,
+                        rng: self.rng.clone(),
+                    };
+                } else {
+                    self.state = DecodeState::Finalize {
+                        chunk: chunk + 1,
+                        logits,
+                    };
+                }
                 Yield::Continue
             }
 

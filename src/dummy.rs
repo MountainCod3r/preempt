@@ -17,10 +17,12 @@ pub struct DummyBackend {
     hidden: usize,
     kv_dim: usize,
     vocab: usize,
+    logits_chunks: usize,
     residual: Option<Vec<f32>>,
     kv: KvHandle,
     pending_steer: Option<Vec<f32>>,
     invocations: AtomicUsize,
+    logits_chunk_invocations: AtomicUsize,
 }
 
 impl DummyBackend {
@@ -33,17 +35,31 @@ impl DummyBackend {
             hidden,
             kv_dim,
             vocab,
+            logits_chunks: 1,
             residual: None,
             kv: KvHandle::new(n_layers, kv_dim),
             pending_steer: None,
             invocations: AtomicUsize::new(0),
+            logits_chunk_invocations: AtomicUsize::new(0),
         }
+    }
+
+    /// Split the logits computation into `n` chunks (to exercise the resumable
+    /// `Finalize` state and mid-logits preemption).
+    pub fn with_logits_chunks(mut self, n: usize) -> Self {
+        self.logits_chunks = n.max(1);
+        self
     }
 
     /// Number of [`Backend::run_layer`] calls so far. The tests use this to
     /// prove that resume continues rather than recomputes.
     pub fn invocation_count(&self) -> usize {
         self.invocations.load(Ordering::Relaxed)
+    }
+
+    /// Number of [`Backend::logits_chunk`] calls so far (same purpose).
+    pub fn logits_chunk_count(&self) -> usize {
+        self.logits_chunk_invocations.load(Ordering::Relaxed)
     }
 }
 
@@ -93,8 +109,17 @@ impl Backend for DummyBackend {
         layer + 1 == self.n_layers
     }
 
-    fn logits(&self) -> Vec<f32> {
+    fn logits_chunks(&self) -> usize {
+        self.logits_chunks
+    }
+
+    fn logits_chunk(&self, i: usize) -> Vec<f32> {
+        self.logits_chunk_invocations.fetch_add(1, Ordering::Relaxed);
         let res = self.residual.as_ref().expect("logits before forward pass");
-        res[..self.vocab].to_vec()
+        // ceil(vocab / chunks): chunks tile [0, vocab) exactly.
+        let cs = (self.vocab + self.logits_chunks - 1) / self.logits_chunks;
+        let start = i * cs;
+        let end = (start + cs).min(self.vocab);
+        res[start..end].to_vec()
     }
 }

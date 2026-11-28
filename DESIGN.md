@@ -331,5 +331,8 @@ the `lm_head`.
 5. **Bind a real backend** — done: `candle-core` backend + latency measurement
    (`docs/measurements.md`).
 6. *(future)* Priority-inheritance lock primitives and deadline admission control.
-7. *(future)* Tile the `lm_head` (and, for hard-ish bounds, the layer GEMMs) to
-   add poll points *inside* the largest matmuls.
+7. **Tile the `lm_head`** — done: chunked logits (`logits_chunks`/`logits_chunk`)
+   with poll points inside the matmul; cuts worst-case poll interval ~3×
+   (`docs/measurements.md#item-7-tiling-the-lm_head`).
+8. *(future)* Tile the layer GEMMs for sub-layer preemption, and add a CUDA
+   backend for GPU measurement.

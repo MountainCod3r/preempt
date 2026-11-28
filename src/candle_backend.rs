@@ -28,6 +28,10 @@ pub struct Config {
     /// MLP hidden dimension; `0` selects `4 * hidden`.
     pub intermediate: usize,
     pub eps: f32,
+    /// Vocabulary entries per `lm_head` chunk. Larger = fewer, bigger poll
+    /// points; smaller = finer-grained preemption. `0` or `>= vocab` disables
+    /// chunking (one monolithic `lm_head`).
+    pub logits_chunk_size: usize,
 }
 
 impl Config {
@@ -39,6 +43,7 @@ impl Config {
             vocab,
             intermediate: 4 * hidden,
             eps: 1e-5,
+            logits_chunk_size: 4096,
         }
     }
 }
@@ -60,12 +65,15 @@ pub struct CandleBackend {
     embed: Tensor,       // [vocab, hidden]
     layers: Vec<Layer>,
     final_norm: Tensor,  // [hidden]
-    lm_head: Tensor,     // [hidden, vocab]
+    /// Contiguous `[hidden, chunk]` slices of the `lm_head`, one per chunk.
+    lm_chunks: Vec<Tensor>,
     residual: Option<Tensor>,      // [1, hidden]
     k_cache: Vec<Option<Tensor>>,  // per layer: [1, n_heads, seq, head_dim]
     v_cache: Vec<Option<Tensor>>,
     pending_steer: Option<Vec<f32>>,
     layer_times: Vec<Duration>,
+    /// Per-chunk `lm_head` durations (interior mutability: `logits_chunk` is `&self`).
+    logits_times: std::cell::RefCell<Vec<Duration>>,
 }
 
 fn rand(shape: (usize, usize)) -> Result<Tensor> {
@@ -126,6 +134,23 @@ impl CandleBackend {
             v_cache.push(None);
         }
 
+        // Slice the lm_head into contiguous chunks up front, so `logits_chunk`
+        // always multiplies against a dense matrix (a `narrow` view is strided
+        // and can fall off the GEMM fast path).
+        let lm_head = rand((cfg.hidden, cfg.vocab)).unwrap();
+        let chunk_size = if cfg.logits_chunk_size == 0 || cfg.logits_chunk_size >= cfg.vocab {
+            cfg.vocab
+        } else {
+            cfg.logits_chunk_size
+        };
+        let n_chunks = (cfg.vocab + chunk_size - 1) / chunk_size;
+        let mut lm_chunks = Vec::with_capacity(n_chunks);
+        for i in 0..n_chunks {
+            let start = i * chunk_size;
+            let end = (start + chunk_size).min(cfg.vocab);
+            lm_chunks.push(lm_head.narrow(1, start, end - start).unwrap().contiguous().unwrap());
+        }
+
         CandleBackend {
             cfg,
             head_dim,
@@ -133,18 +158,24 @@ impl CandleBackend {
             embed,
             layers,
             final_norm: rand1((cfg.hidden,)).unwrap(),
-            lm_head: rand((cfg.hidden, cfg.vocab)).unwrap(),
+            lm_chunks,
             residual: None,
             k_cache,
             v_cache,
             pending_steer: None,
             layer_times: Vec::new(),
+            logits_times: std::cell::RefCell::new(Vec::new()),
         }
     }
 
     /// Per-layer wall-clock durations recorded during the last forward pass.
     pub fn layer_times(&self) -> &[Duration] {
         &self.layer_times
+    }
+
+    /// Per-chunk `lm_head` durations.
+    pub fn logits_times(&self) -> std::cell::Ref<'_, Vec<Duration>> {
+        self.logits_times.borrow()
     }
 
     /// Clear accumulated layer timings (to time a single clean pass).
@@ -230,14 +261,24 @@ impl Backend for CandleBackend {
         layer + 1 == self.cfg.n_layers
     }
 
-    fn logits(&self) -> Vec<f32> {
+    fn logits_chunks(&self) -> usize {
+        self.lm_chunks.len()
+    }
+
+    fn logits_chunk(&self, i: usize) -> Vec<f32> {
+        let t0 = std::time::Instant::now();
         let h = self.residual.as_ref().unwrap();
+        // The final norm is recomputed per chunk; it is O(hidden) and negligible
+        // next to the O(hidden * chunk) matmul this splits.
         let x = rms_norm(h, &self.final_norm, self.cfg.eps).unwrap();
-        x.matmul(&self.lm_head)
+        let out = x
+            .matmul(&self.lm_chunks[i])
             .unwrap()
             .squeeze(0)
             .unwrap()
             .to_vec1::<f32>()
-            .unwrap()
+            .unwrap();
+        self.logits_times.borrow_mut().push(t0.elapsed());
+        out
     }
 }

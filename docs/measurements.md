@@ -82,3 +82,35 @@ poll point per layer, and its worst-case interrupt latency is the worst-case
 duration of *one* kernel invocation, currently dominated by the `lm_head`. That
 is a precise, measured, and honest statement of the soft-real-time guarantee —
 no WCET hand-waving.
+
+---
+
+## Item 7: tiling the `lm_head`
+
+The finding above — "the worst case is the `lm_head`, not a layer" — is exactly
+what roadmap item 7 addresses. The fix is the same trick one level down: split
+the `lm_head` matmul along the vocabulary dimension into chunks, and add a poll
+point between chunks. In the `Backend` trait this is `logits_chunks()` +
+`logits_chunk(i)`, and in the session it is the `Finalize { chunk, logits }`
+state, which resumes mid-`lm_head` without recomputing already-done chunks
+(proven by `tests/preempt.rs::preempt_mid_logits_preserves_output`).
+
+Measured cleanly (no interrupt thread, pure decode; `hidden=384, n_layers=4,
+vocab=65536`), so the comparison isolates the matmul from scheduling noise:
+
+| config | `lm_head` chunk (med / max) | **max step (poll interval)** |
+|---|---|---|
+| monolithic `lm_head` (`chunk=0`) | 8.9 ms / 13.1 ms | **13.2 ms** |
+| tiled `lm_head` (`chunk=4096`, 16 chunks) | 0.60 ms / 1.6 ms | **4.1 ms** |
+
+**The tiling cut the worst-case poll interval by 3.2×, from ~13 ms down to
+~4 ms — which is now a *layer*, the next-largest unit.** The `lm_head` is no
+longer the bottleneck; per-chunk cost (~0.6 ms) is comfortably below a layer
+(~2 ms). The worst-case preemption latency tracks this: bounded by one step,
+and one step is now bounded by one layer.
+
+The remaining ceiling is a single transformer layer (~2–4 ms on this CPU). If a
+tighter bound is ever needed, the same chunking applies to the layer GEMMs
+(QKV/output/MLP projections) — a kernel change, not an architecture change; the
+scheduler, `Control` token, and continuation state are untouched.
+

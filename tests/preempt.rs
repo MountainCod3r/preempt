@@ -143,3 +143,52 @@ fn injection_mid_generation_splices_tool_result() {
     assert_eq!(gen.len(), 8, "3 prompt-independent... total generated length is bounded");
     assert_eq!(sampled_after.len(), 4, "sampled tokens are everything except the splice");
 }
+
+/// A session whose `lm_head` is split into three chunks, so we can preempt
+/// *inside* the logits computation (the point of roadmap item 7).
+fn make_chunked_session(id: SessionId) -> Session<DummyBackend> {
+    Session::new(
+        id,
+        DummyBackend::new(4, 16, 8, 8).with_logits_chunks(3),
+        vec![1, 2, 3],
+        config(),
+    )
+}
+
+fn advance_until_finalize_chunk(s: &mut Session<DummyBackend>, target: usize) {
+    loop {
+        let y = s.step();
+        assert!(!matches!(y, Yield::Finished), "finished before reaching chunk");
+        if let DecodeState::Finalize { chunk, .. } = s.state() {
+            if *chunk == target {
+                return;
+            }
+        }
+    }
+}
+
+#[test]
+fn preempt_mid_logits_preserves_output() {
+    // Reference: uninterrupted, three-chunk logits.
+    let mut a = make_chunked_session(0);
+    let out_a = run_to_completion(&mut a);
+    let layer_inv_a = a.backend().invocation_count();
+    let chunk_inv_a = a.backend().logits_chunk_count();
+
+    // Interrupted: pause mid-logits (after chunk 0, before chunk 1), resume.
+    let mut b = make_chunked_session(0);
+    advance_until_finalize_chunk(&mut b, 1);
+    let out_b = run_to_completion(&mut b);
+
+    assert_eq!(out_a, out_b, "preempted logits diverged from uninterrupted run");
+    assert_eq!(
+        b.backend().invocation_count(),
+        layer_inv_a,
+        "resume recomputed layers"
+    );
+    assert_eq!(
+        b.backend().logits_chunk_count(),
+        chunk_inv_a,
+        "resume recomputed already-done lm_head chunks"
+    );
+}
