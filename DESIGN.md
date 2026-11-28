@@ -160,17 +160,25 @@ A session is a **resumable state machine**, not a live stack:
 
 ```rust
 enum DecodeState {
-    Embed,                                  // embed the next token
-    InToken { layer: usize, residual: Tensor }, // mid-token: the pause point
-    Sampling { logits: Vec<f32>, rng: Rng },    // forward pass done, about to sample
+    Embed,                              // begin the forward pass for the next token
+    InToken { layer: usize },           // mid-token: the next layer to run
+    Finalize,                           // last layer done; compute logits (lm_head)
+    Sampling { logits: Vec<f32>, rng: Rng }, // logits ready, about to sample
     Finished,
 }
 ```
 
-The `InToken { layer, residual }` variant *is* the context switch. Preempting at
-layer `l` means: return to the scheduler holding `(l, residual)` plus the
-session's `(position, rng, kv_handle)`. Resuming means: drop back into
-`InToken { layer: l, residual }` and continue the layer loop.
+Notice what is *not* here: the residual stream and the KV cache. Those live
+**inside the backend**, which is owned by the session. The context switch
+therefore records only a layer index, a position, and an RNG — everything heavy
+stays put, on-device, without being copied through a host buffer at every layer
+boundary. The `InToken { layer }` variant *is* the context switch: preempting at
+layer `l` means returning to the scheduler holding `(l, position, rng)`;
+resuming means dropping back into `InToken { layer: l }` and continuing.
+
+`Finalize` is a deliberate separate state: the `lm_head` projection is often the
+single largest matmul in a decode step, so it gets its own poll point rather than
+being bundled with the last layer (see `docs/measurements.md`).
 
 ### 4.2 The control token (the "interrupt flag")
 
@@ -286,7 +294,8 @@ preempt/
 ```
 
 The core crate is intentionally dependency-free (`std` only). A real backend
-(candle, CUDA) plugs in behind the `Backend` trait without touching the scheduler.
+(candle, CUDA) plugs in behind the `Backend` trait without touching the
+scheduler. A `candle-core` backend ships behind the `candle` feature flag.
 
 ---
 
@@ -304,6 +313,12 @@ Plus a third, in the KV module: **fork-on-write** produces two divergent,
 independently-writable generations from one shared prefix, at the cost of one
 block copy, with the parent's state untouched.
 
+And a fourth, measured on real compute: **the preemption latency is bounded by
+one step.** See `docs/measurements.md` for the numbers — the short version is
+that the median interrupt→yield latency is ~half a layer (interrupts land
+mid-step uniformly), and the worst case is set by the single largest matmul,
+the `lm_head`.
+
 ---
 
 ## 10. Roadmap
@@ -313,6 +328,8 @@ block copy, with the parent's state untouched.
    paged KV, reference backend, the tests above.
 3. **Scheduling theory** — `docs/scheduling.md`.
 4. **Fork-on-write KV** — `docs/kv-cache.md` + `kv.rs`.
-5. *(future)* Bind a real backend (candle/mistral.rs) and measure actual
-   preemption latency distributions.
+5. **Bind a real backend** — done: `candle-core` backend + latency measurement
+   (`docs/measurements.md`).
 6. *(future)* Priority-inheritance lock primitives and deadline admission control.
+7. *(future)* Tile the `lm_head` (and, for hard-ish bounds, the layer GEMMs) to
+   add poll points *inside* the largest matmuls.

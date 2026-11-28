@@ -2,19 +2,24 @@
 //! real backends.
 //!
 //! It performs no real math — it applies a fixed, deterministic transform per
-//! layer — but it exercises the full [`Backend`] contract: embed, per-layer
-//! forward with a key/value output, and logits. Determinism is what lets the
-//! tests prove that preempt-and-resume reproduces an uninterrupted run exactly.
+//! layer — but it exercises the full [`Backend`] contract and keeps its KV state
+//! in a real paged [`KvHandle`], so the "state in the attention heads" is a
+//! first-class object even here. Determinism is what lets the tests prove that
+//! preempt-and-resume reproduces an uninterrupted run exactly.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::backend::{Backend, Tensor};
+use crate::backend::Backend;
+use crate::kv::KvHandle;
 
 pub struct DummyBackend {
     n_layers: usize,
     hidden: usize,
     kv_dim: usize,
     vocab: usize,
+    residual: Option<Vec<f32>>,
+    kv: KvHandle,
+    pending_steer: Option<Vec<f32>>,
     invocations: AtomicUsize,
 }
 
@@ -28,6 +33,9 @@ impl DummyBackend {
             hidden,
             kv_dim,
             vocab,
+            residual: None,
+            kv: KvHandle::new(n_layers, kv_dim),
+            pending_steer: None,
             invocations: AtomicUsize::new(0),
         }
     }
@@ -44,31 +52,49 @@ impl Backend for DummyBackend {
         self.n_layers
     }
 
-    fn kv_dim(&self) -> usize {
-        self.kv_dim
-    }
-
     fn vocab(&self) -> usize {
         self.vocab
     }
 
-    fn embed(&self, token: u32) -> Tensor {
+    fn begin_token(&mut self, token: u32, pos: usize) {
+        debug_assert_eq!(pos, self.kv.seq_len(), "positions out of sync");
         let mut data = vec![0.0; self.hidden];
         for (i, x) in data.iter_mut().enumerate() {
             *x = (token as f32 + 1.0) * ((i + 1) as f32);
         }
-        Tensor::from_vec(vec![self.hidden], data)
+        if let Some(delta) = self.pending_steer.take() {
+            for (r, d) in data.iter_mut().zip(delta) {
+                *r += d;
+            }
+        }
+        self.residual = Some(data);
     }
 
-    fn run_layer(&mut self, layer: usize, residual: &Tensor) -> (Tensor, Vec<f32>) {
+    fn steer(&mut self, delta: &[f32]) {
+        match &mut self.residual {
+            Some(res) => {
+                debug_assert_eq!(res.len(), delta.len());
+                for (r, d) in res.iter_mut().zip(delta) {
+                    *r += d;
+                }
+            }
+            None => self.pending_steer = Some(delta.to_vec()),
+        }
+    }
+
+    fn run_layer(&mut self, layer: usize) -> bool {
         self.invocations.fetch_add(1, Ordering::Relaxed);
+        let res = self.residual.as_ref().expect("run_layer before begin_token");
         let w = (layer as f32 + 1.0) * 0.5;
-        let data: Vec<f32> = residual.data.iter().map(|&x| x * w + 1.0).collect();
+        let data: Vec<f32> = res.iter().map(|&x| x * w + 1.0).collect();
         let kv: Vec<f32> = data.iter().take(self.kv_dim).copied().collect();
-        (Tensor::from_vec(vec![self.hidden], data), kv)
+        self.kv.append_layer(layer, &kv);
+        self.residual = Some(data);
+        layer + 1 == self.n_layers
     }
 
-    fn logits(&self, residual: &Tensor) -> Vec<f32> {
-        residual.data[..self.vocab].to_vec()
+    fn logits(&self) -> Vec<f32> {
+        let res = self.residual.as_ref().expect("logits before forward pass");
+        res[..self.vocab].to_vec()
     }
 }

@@ -7,7 +7,7 @@
 //! resumable continuation rather than a running function. Driving a session via
 //! [`Session::run`] polls a [`Control`] token once per transformer layer, so a
 //! higher-priority interrupt can preempt the generation at a bounded point and
-//! it can later resume with its attention state (the KV cache) fully intact.
+//! it can later resume with its attention state fully intact.
 //!
 //! ```
 //! use preempt::*;
@@ -30,9 +30,9 @@
 //! }
 //! ```
 //!
-//! See the crate-level design document (`DESIGN.md`) for the full architecture,
-//! `docs/scheduling.md` for the scheduling model, and `docs/kv-cache.md` for the
-//! paged KV cache and copy-on-write fork.
+//! See `DESIGN.md` for the full architecture, `docs/scheduling.md` for the
+//! scheduling model, and `docs/kv-cache.md` for the paged KV cache and
+//! copy-on-write fork.
 
 pub mod backend;
 pub mod control;
@@ -41,9 +41,15 @@ pub mod kv;
 pub mod scheduler;
 pub mod session;
 
-pub use backend::{Backend, Tensor};
+#[cfg(feature = "candle")]
+pub mod candle_backend;
+
+pub use backend::Backend;
 pub use control::{Control, Interrupt, InterruptQueue, TimeBudget};
 pub use dummy::DummyBackend;
 pub use kv::{KvHandle, BLOCK_TOKENS};
 pub use scheduler::Scheduler;
 pub use session::{DecodeState, Rng, Session, SessionConfig, SessionId, Yield};
+
+#[cfg(feature = "candle")]
+pub use candle_backend::{CandleBackend, Config as CandleConfig};

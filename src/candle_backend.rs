@@ -1,0 +1,243 @@
+//! `candle-core` backend: a real, randomly-initialized transformer decoder.
+//!
+//! This binds a real tensor library behind the [`Backend`] trait. Weights are
+//! randomly initialized — their *values* are irrelevant to the point of this
+//! backend, which is to exercise real GEMMs with real shapes and to measure
+//! preemption latency. The compute graph (RMSNorm + attention with a growing KV
+//! cache + SwiGLU MLP per layer, final RMSNorm + `lm_head`) matches a production
+//! decoder.
+//!
+//! The residual and KV cache are owned by the backend and stay as candle tensors
+//! for the whole forward pass — nothing is copied through a host buffer at layer
+//! boundaries except the small logits vector, which is exactly the property the
+//! trait was designed around.
+
+use std::time::{Duration, Instant};
+
+use candle_core::{Device, DType, Result, Tensor};
+
+use crate::backend::Backend;
+
+/// Model configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    pub n_layers: usize,
+    pub hidden: usize,
+    pub n_heads: usize,
+    pub vocab: usize,
+    /// MLP hidden dimension; `0` selects `4 * hidden`.
+    pub intermediate: usize,
+    pub eps: f32,
+}
+
+impl Config {
+    pub fn new(n_layers: usize, hidden: usize, n_heads: usize, vocab: usize) -> Self {
+        Config {
+            n_layers,
+            hidden,
+            n_heads,
+            vocab,
+            intermediate: 4 * hidden,
+            eps: 1e-5,
+        }
+    }
+}
+
+struct Layer {
+    w_qkv: Tensor, // [hidden, 3*hidden]
+    w_o: Tensor,   // [hidden, hidden]
+    w_gate: Tensor, // [hidden, intermediate]
+    w_up: Tensor,  // [hidden, intermediate]
+    w_down: Tensor, // [intermediate, hidden]
+    norm1: Tensor, // [hidden]
+    norm2: Tensor, // [hidden]
+}
+
+pub struct CandleBackend {
+    cfg: Config,
+    head_dim: usize,
+    device: Device,
+    embed: Tensor,       // [vocab, hidden]
+    layers: Vec<Layer>,
+    final_norm: Tensor,  // [hidden]
+    lm_head: Tensor,     // [hidden, vocab]
+    residual: Option<Tensor>,      // [1, hidden]
+    k_cache: Vec<Option<Tensor>>,  // per layer: [1, n_heads, seq, head_dim]
+    v_cache: Vec<Option<Tensor>>,
+    pending_steer: Option<Vec<f32>>,
+    layer_times: Vec<Duration>,
+}
+
+fn rand(shape: (usize, usize)) -> Result<Tensor> {
+    Tensor::rand(-0.02f32, 0.02f32, shape, &Device::Cpu)
+}
+
+fn rand1(shape: (usize,)) -> Result<Tensor> {
+    Tensor::rand(-0.02f32, 0.02f32, shape, &Device::Cpu)
+}
+
+fn rms_norm(x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor> {
+    let x = x.to_dtype(DType::F32)?;
+    let n = x.dim(1)? as f64;
+    // mean(x^2) over the feature dim -> [1], then [1,1] for broadcast.
+    let mean_sq = x.sqr()?.sum(1)?.affine(1.0 / n, 0.0)?;
+    let rms = mean_sq.affine(1.0, eps as f64)?.sqrt()?.unsqueeze(1)?;
+    x.broadcast_div(&rms)?.broadcast_mul(w)
+}
+
+// `softmax` and `sigmoid` live in `candle-nn`, not `candle-core`; reimplemented
+// here from primitives to keep the dependency surface minimal. Numerical
+// stability of the softmax is irrelevant for a latency measurement (and for
+// these small random weights the inputs are already small).
+fn softmax(x: &Tensor, dim: usize) -> Result<Tensor> {
+    let e = x.exp()?;
+    let s = e.sum_keepdim(dim)?;
+    e.broadcast_div(&s)
+}
+
+fn sigmoid(x: &Tensor) -> Result<Tensor> {
+    // 1 / (1 + exp(-x))
+    let denom = x.neg()?.exp()?.affine(1.0, 1.0)?;
+    denom.recip()
+}
+
+impl CandleBackend {
+    pub fn new(cfg: Config) -> Self {
+        assert_eq!(cfg.hidden % cfg.n_heads, 0, "hidden must be divisible by n_heads");
+        let head_dim = cfg.hidden / cfg.n_heads;
+        let intermediate = if cfg.intermediate == 0 { 4 * cfg.hidden } else { cfg.intermediate };
+        let device = Device::Cpu;
+
+        let embed = rand((cfg.vocab, cfg.hidden)).unwrap();
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        let mut k_cache = Vec::with_capacity(cfg.n_layers);
+        let mut v_cache = Vec::with_capacity(cfg.n_layers);
+        for _ in 0..cfg.n_layers {
+            layers.push(Layer {
+                w_qkv: rand((cfg.hidden, 3 * cfg.hidden)).unwrap(),
+                w_o: rand((cfg.hidden, cfg.hidden)).unwrap(),
+                w_gate: rand((cfg.hidden, intermediate)).unwrap(),
+                w_up: rand((cfg.hidden, intermediate)).unwrap(),
+                w_down: rand((intermediate, cfg.hidden)).unwrap(),
+                norm1: rand1((cfg.hidden,)).unwrap(),
+                norm2: rand1((cfg.hidden,)).unwrap(),
+            });
+            k_cache.push(None);
+            v_cache.push(None);
+        }
+
+        CandleBackend {
+            cfg,
+            head_dim,
+            device,
+            embed,
+            layers,
+            final_norm: rand1((cfg.hidden,)).unwrap(),
+            lm_head: rand((cfg.hidden, cfg.vocab)).unwrap(),
+            residual: None,
+            k_cache,
+            v_cache,
+            pending_steer: None,
+            layer_times: Vec::new(),
+        }
+    }
+
+    /// Per-layer wall-clock durations recorded during the last forward pass.
+    pub fn layer_times(&self) -> &[Duration] {
+        &self.layer_times
+    }
+
+    /// Clear accumulated layer timings (to time a single clean pass).
+    pub fn clear_layer_times(&mut self) {
+        self.layer_times.clear();
+    }
+}
+
+impl Backend for CandleBackend {
+    fn n_layers(&self) -> usize {
+        self.cfg.n_layers
+    }
+
+    fn vocab(&self) -> usize {
+        self.cfg.vocab
+    }
+
+    fn begin_token(&mut self, token: u32, _pos: usize) {
+        let mut e = self.embed.narrow(0, token as usize, 1).unwrap(); // [1, hidden]
+        if let Some(delta) = self.pending_steer.take() {
+            let dt = Tensor::from_vec(delta, (1, self.cfg.hidden), &self.device).unwrap();
+            e = e.add(&dt).unwrap();
+        }
+        self.residual = Some(e);
+    }
+
+    fn steer(&mut self, delta: &[f32]) {
+        if self.residual.is_some() {
+            let dt = Tensor::from_vec(delta.to_vec(), (1, self.cfg.hidden), &self.device).unwrap();
+            let r = self.residual.take().unwrap();
+            self.residual = Some(r.add(&dt).unwrap());
+        } else {
+            self.pending_steer = Some(delta.to_vec());
+        }
+    }
+
+    fn run_layer(&mut self, layer: usize) -> bool {
+        let t0 = Instant::now();
+        let head_dim = self.head_dim;
+        let n_heads = self.cfg.n_heads;
+        let hidden = self.cfg.hidden;
+
+        let h = self.residual.as_ref().unwrap();
+
+        // --- attention ---
+        let x = rms_norm(h, &self.layers[layer].norm1, self.cfg.eps).unwrap();
+        let qkv = x.matmul(&self.layers[layer].w_qkv).unwrap(); // [1, 3*hidden]
+        let q = qkv.narrow(1, 0, hidden).unwrap().reshape((1, n_heads, 1, head_dim)).unwrap();
+        let k = qkv.narrow(1, hidden, hidden).unwrap().reshape((1, n_heads, 1, head_dim)).unwrap();
+        let v = qkv.narrow(1, 2 * hidden, hidden).unwrap().reshape((1, n_heads, 1, head_dim)).unwrap();
+
+        // Append this token's k/v to the growing cache.
+        let (k_cache, v_cache) = {
+            let kc = match self.k_cache[layer].as_ref() {
+                Some(prev) => Tensor::cat(&[prev, &k], 2).unwrap(),
+                None => k,
+            };
+            let vc = match self.v_cache[layer].as_ref() {
+                Some(prev) => Tensor::cat(&[prev, &v], 2).unwrap(),
+                None => v,
+            };
+            (kc, vc)
+        };
+
+        let scale = 1.0 / (head_dim as f64).sqrt();
+        let att = q.matmul(&k_cache.transpose(2, 3).unwrap()).unwrap();
+        let att = softmax(&att.affine(scale, 0.0).unwrap(), 3).unwrap();
+        let out = att.matmul(&v_cache).unwrap().reshape((1, hidden)).unwrap();
+        let out = out.matmul(&self.layers[layer].w_o).unwrap();
+        let h = h.add(&out).unwrap();
+
+        // --- SwiGLU MLP ---
+        let x = rms_norm(&h, &self.layers[layer].norm2, self.cfg.eps).unwrap();
+        let gate = x.matmul(&self.layers[layer].w_gate).unwrap();
+        let up = x.matmul(&self.layers[layer].w_up).unwrap();
+        let mlp = sigmoid(&gate).unwrap().mul(&up).unwrap().matmul(&self.layers[layer].w_down).unwrap();
+        let h = h.add(&mlp).unwrap();
+
+        self.residual = Some(h);
+        self.k_cache[layer] = Some(k_cache);
+        self.v_cache[layer] = Some(v_cache);
+        self.layer_times.push(t0.elapsed());
+        layer + 1 == self.cfg.n_layers
+    }
+
+    fn logits(&self) -> Vec<f32> {
+        let h = self.residual.as_ref().unwrap();
+        let x = rms_norm(h, &self.final_norm, self.cfg.eps).unwrap();
+        x.matmul(&self.lm_head)
+            .unwrap()
+            .squeeze(0)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+    }
+}

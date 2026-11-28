@@ -28,11 +28,14 @@ playing the role of the register file.
 1. [`DESIGN.md`](DESIGN.md) — the architecture and the core arguments.
 2. [`docs/scheduling.md`](docs/scheduling.md) — priorities, deadlines, priority inheritance.
 3. [`docs/kv-cache.md`](docs/kv-cache.md) — paged KV cache and fork-on-write branching.
+4. [`docs/measurements.md`](docs/measurements.md) — measured preemption latency on a real (candle) backend.
 
 ## Quick start
 
 ```bash
-cargo test          # proves preempt+resume preserves state & output
+cargo test                                    # core (std-only): proves preempt+resume
+cargo test --features candle                  # + candle-backend smoke tests
+cargo run --release --example measure_latency --features candle  # measured preemption latency
 ```
 
 ```rust
@@ -62,8 +65,9 @@ loop {
 
 ## Status
 
-Prototype: resumable decode loop, control token, scheduler, paged KV cache with
-copy-on-write fork, and a deterministic reference backend. See the roadmap in
+Resumable decode loop, control token, scheduler, paged KV cache with copy-on-write
+fork, a deterministic reference backend, and a `candle-core` backend (feature
+`candle`) with a measured preemption-latency distribution. See the roadmap in
 [`DESIGN.md`](DESIGN.md#10-roadmap).
 
 ## License

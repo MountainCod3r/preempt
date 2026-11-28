@@ -2,15 +2,16 @@
 //!
 //! A session is not a running function call. It is a *continuation* — a state
 //! machine that can be paused at any transformer-layer boundary and resumed with
-//! its attention state (the KV cache) fully intact. The [`DecodeState::InToken`]
-//! variant is the context switch: it holds exactly `(layer, residual)`, which is
-//! everything needed to resume a forward pass mid-token.
+//! its attention state (held inside the backend) fully intact.
+//!
+//! The heavy state — the residual stream and the KV cache — lives in the
+//! backend. The core only tracks the *control* state needed to resume: which
+//! layer to run next, the token position, and the sampler RNG.
 
 use std::time::Instant;
 
-use crate::backend::{Backend, Tensor};
+use crate::backend::Backend;
 use crate::control::{Control, TimeBudget};
-use crate::kv::KvHandle;
 
 pub type SessionId = u64;
 
@@ -53,20 +54,20 @@ pub struct SessionConfig {
 }
 
 /// Where a session is in its decode. This *is* the task context.
+///
+/// Note what is *not* here: the residual and the KV cache. They live inside the
+/// backend, which is owned by the session. The context switch therefore records
+/// only a layer index, a position, and an RNG — everything heavy stays put.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecodeState {
-    /// About to embed the next token (`seq[kv.seq_len()]`).
+    /// About to begin the forward pass for `seq[pos]`.
     Embed,
-    /// Mid-token: `layer` layers done, `residual` carries the hidden state.
-    InToken {
-        layer: usize,
-        residual: Tensor,
-    },
-    /// Forward pass complete; logits ready to sample.
-    Sampling {
-        logits: Vec<f32>,
-        rng: Rng,
-    },
+    /// Mid-token: `layer` is the next layer to run.
+    InToken { layer: usize },
+    /// Last layer done; about to compute logits from the final residual.
+    Finalize,
+    /// Logits ready to sample.
+    Sampling { logits: Vec<f32>, rng: Rng },
     Finished,
 }
 
@@ -89,13 +90,13 @@ pub enum Yield {
 pub struct Session<B: Backend> {
     pub id: SessionId,
     backend: B,
-    kv: KvHandle,
     /// Prompt tokens followed by generated tokens (and any injected tokens).
     seq: Vec<u32>,
     prompt_len: usize,
+    /// Number of tokens whose forward pass is complete.
+    pos: usize,
     eos: Option<u32>,
     force_stop: bool,
-    pending_steering: Option<Vec<f32>>,
     state: DecodeState,
     rng: Rng,
     config: SessionConfig,
@@ -108,17 +109,15 @@ pub struct Session<B: Backend> {
 impl<B: Backend> Session<B> {
     pub fn new(id: SessionId, backend: B, prompt: Vec<u32>, config: SessionConfig) -> Self {
         assert!(!prompt.is_empty(), "prompt must not be empty");
-        let kv = KvHandle::new(backend.n_layers(), backend.kv_dim());
         let prompt_len = prompt.len();
         Session {
             id,
             backend,
-            kv,
             seq: prompt,
             prompt_len,
+            pos: 0,
             eos: None,
             force_stop: false,
-            pending_steering: None,
             state: DecodeState::Embed,
             rng: Rng::new(config.seed),
             config,
@@ -140,9 +139,9 @@ impl<B: Backend> Session<B> {
         &self.backend
     }
 
-    /// Number of tokens whose forward pass is fully written to the KV cache.
+    /// Number of tokens whose forward pass is fully complete.
     pub fn processed(&self) -> usize {
-        self.kv.seq_len()
+        self.pos
     }
 
     /// The full token sequence (prompt + generated + injected).
@@ -150,13 +149,9 @@ impl<B: Backend> Session<B> {
         &self.seq
     }
 
-    /// Only the generated tokens.
+    /// Only the tokens after the prompt (generated + injected).
     pub fn generated(&self) -> &[u32] {
         &self.seq[self.prompt_len..]
-    }
-
-    pub fn kv(&self) -> &KvHandle {
-        &self.kv
     }
 
     /// The priority the scheduler should treat as authoritative. In the full
@@ -183,9 +178,10 @@ impl<B: Backend> Session<B> {
         }
     }
 
-    /// Activation steering: add `delta` to the residual on the next embed.
+    /// Activation steering: forwarded to the backend, which applies it to the
+    /// current residual (mid-token) or the next one (between tokens).
     pub fn steer(&mut self, delta: Vec<f32>) {
-        self.pending_steering = Some(delta);
+        self.backend.steer(&delta);
     }
 
     pub fn reprioritize(&mut self, priority: i32, deadline: Option<Instant>) {
@@ -195,51 +191,42 @@ impl<B: Backend> Session<B> {
 
     // ---- the decode kernel ----
 
-    /// Advance the decode by exactly one unit of work (one embed, one layer, or
-    /// one sample). Returns [`Yield::Continue`] for intermediate steps.
+    /// Advance the decode by exactly one unit of work (one embed, one layer, one
+    /// logits pass, or one sample). Returns [`Yield::Continue`] for intermediate
+    /// steps.
     pub fn step(&mut self) -> Yield {
         let state = std::mem::replace(&mut self.state, DecodeState::Embed);
         match state {
             DecodeState::Embed => {
-                let idx = self.kv.seq_len();
-                assert!(idx < self.seq.len(), "no token to embed");
-                let mut residual = self.backend.embed(self.seq[idx]);
-                if let Some(delta) = self.pending_steering.take() {
-                    debug_assert_eq!(delta.len(), residual.data.len());
-                    for (r, d) in residual.data.iter_mut().zip(delta) {
-                        *r += d;
-                    }
-                }
-                self.state = DecodeState::InToken {
-                    layer: 0,
-                    residual,
-                };
+                assert!(self.pos < self.seq.len(), "no token to embed");
+                self.backend.begin_token(self.seq[self.pos], self.pos);
+                self.state = DecodeState::InToken { layer: 0 };
                 Yield::Continue
             }
 
-            DecodeState::InToken { layer, residual } => {
-                let (res, kv) = self.backend.run_layer(layer, &residual);
-                self.kv.append_layer(layer, &kv);
-
-                if layer + 1 == self.backend.n_layers() {
-                    // This token's forward pass is complete. If there are more
-                    // queued tokens (prefill, or an injection landed mid-token),
-                    // embed the next one; otherwise sample.
-                    if self.kv.seq_len() < self.seq.len() {
-                        self.state = DecodeState::Embed;
+            DecodeState::InToken { layer } => {
+                let last = self.backend.run_layer(layer);
+                if last {
+                    self.pos += 1;
+                    // More queued tokens (prefill, or an injection landed
+                    // mid-token)? Embed the next one. Otherwise finalize.
+                    self.state = if self.pos < self.seq.len() {
+                        DecodeState::Embed
                     } else {
-                        let logits = self.backend.logits(&res);
-                        self.state = DecodeState::Sampling {
-                            logits,
-                            rng: self.rng.clone(),
-                        };
-                    }
-                } else {
-                    self.state = DecodeState::InToken {
-                        layer: layer + 1,
-                        residual: res,
+                        DecodeState::Finalize
                     };
+                } else {
+                    self.state = DecodeState::InToken { layer: layer + 1 };
                 }
+                Yield::Continue
+            }
+
+            DecodeState::Finalize => {
+                let logits = self.backend.logits();
+                self.state = DecodeState::Sampling {
+                    logits,
+                    rng: self.rng.clone(),
+                };
                 Yield::Continue
             }
 

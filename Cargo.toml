@@ -8,8 +8,17 @@ keywords = ["llm", "inference", "rtos", "scheduler", "preemption"]
 categories = ["concurrency", "science"]
 
 [dependencies]
-# Intentionally empty: the core is backend-agnostic and std-only.
-# Real compute plugs in behind the `Backend` trait (candle, CUDA, etc.).
+# The core is std-only and backend-agnostic. Real compute plugs in behind the
+# `Backend` trait via the optional `candle` feature.
+candle-core = { version = "0.11.1", optional = true }
+
+[features]
+default = []
+candle = ["dep:candle-core"]
+
+[[example]]
+name = "measure_latency"
+required-features = ["candle"]
 
 [profile.release]
 lto = "thin"
