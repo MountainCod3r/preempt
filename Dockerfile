@@ -14,6 +14,9 @@ ARG FEATURES="candle"
 # ---- builder ---------------------------------------------------------------
 FROM rust:1.98-slim AS builder
 
+# Re-declared inside the stage so the global build-arg value is usable here.
+ARG FEATURES
+
 WORKDIR /app
 
 # Warm the dependency cache: copy manifests, write a stub crate, and compile —
@@ -25,19 +28,25 @@ RUN mkdir -p src examples && \
     echo 'fn main() {}' > examples/measure_latency.rs && \
     cargo build --release --features "$FEATURES" --example measure_latency
 
-# Build the real crate and the measurement binary.
+# Build the real crate and the measurement binary. Docker's COPY preserves the
+# source mtimes, which can predate the warm-up artifacts above, so cargo would
+# skip the rebuild; touch the sources to force it.
 COPY . .
-RUN cargo build --release --features "$FEATURES" --example measure_latency
+RUN find src examples tests -type f -exec touch {} + && \
+    cargo build --release --features "$FEATURES" --example measure_latency
 
 # ---- test ------------------------------------------------------------------
 # `docker build --target test` compiles and runs the full suite (core + candle).
 # Fails the build if any test fails.
 FROM builder AS test
+ARG FEATURES
 RUN cargo test && cargo test --features "$FEATURES"
 
 # ---- runtime ----------------------------------------------------------------
-# Minimal image carrying only the measurement runner.
-FROM debian:bookworm-slim AS runtime
+# Minimal image carrying only the measurement runner. The base must have a glibc
+# at least as new as the builder's (`rust:1.98-slim` → Debian trixie, glibc 2.41;
+# `bookworm-slim`'s 2.36 is too old).
+FROM debian:trixie-slim AS runtime
 
 COPY --from=builder /app/target/release/examples/measure_latency /usr/local/bin/measure_latency
 
