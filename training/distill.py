@@ -74,14 +74,21 @@ class Teacher:
         from transformers import AutoModelForCausalLM, AutoTokenizer, pipeline
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         model = AutoModelForCausalLM.from_pretrained(
-            model_id, torch_dtype=torch.bfloat16, device_map="auto"
-        )
+            model_id, dtype=torch.bfloat16
+        ).to(device)
         self.pipe = pipeline("text-generation", model=model, tokenizer=self.tokenizer)
 
     def complete(self, prompt: str, max_new_tokens: int = 512) -> str:
+        # Wrap in the model's chat template so an instruct model sees the
+        # expected format (raw text materially degrades instruct-tuned models).
+        messages = [{"role": "user", "content": prompt}]
+        text = self.tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
         out = self.pipe(
-            prompt,
+            text,
             max_new_tokens=max_new_tokens,
             do_sample=True,
             temperature=0.7,
@@ -108,9 +115,14 @@ def extract_json_list(text: str):
     raise ValueError(f"no JSON array found in: {text[:200]!r}")
 
 
-def generate_scenarios(teacher: Teacher, n: int) -> list[dict]:
-    raw = teacher.complete(GENERATE_PROMPT.format(n=n), max_new_tokens=2048)
-    return extract_json_list(raw)
+def generate_scenarios(teacher: Teacher, n: int, batch: int = 25) -> list[dict]:
+    examples: list[dict] = []
+    while len(examples) < n:
+        k = min(batch, n - len(examples))
+        raw = teacher.complete(GENERATE_PROMPT.format(n=k), max_new_tokens=2048)
+        examples.extend(extract_json_list(raw))
+        print(f"  generated {len(examples)}/{n}", flush=True)
+    return examples[:n]
 
 
 def label_examples(teacher: Teacher, examples: list[dict], chunk: int = 20) -> list[dict]:
@@ -132,12 +144,13 @@ def main() -> None:
     ap.add_argument("--teacher", required=True, help="HF model id of the teacher instruct model.")
     ap.add_argument("--n", type=int, default=2000, help="number of examples to generate.")
     ap.add_argument("--chunk", type=int, default=20, help="examples per labeling request.")
+    ap.add_argument("--gen-batch", type=int, default=25, help="scenarios per generation request.")
     ap.add_argument("--output", default="data.jsonl", help="output JSONL path.")
     args = ap.parse_args()
 
     teacher = Teacher(args.teacher)
     print(f"generating {args.n} scenarios with {args.teacher} ...")
-    examples = generate_scenarios(teacher, args.n)
+    examples = generate_scenarios(teacher, args.n, args.gen_batch)
     print(f"labeling {len(examples)} examples ...")
     labeled = label_examples(teacher, examples, args.chunk)
 

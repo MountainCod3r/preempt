@@ -1,109 +1,102 @@
 # Preempt
 
-A preemptible, resumable LLM inference runtime in Rust, structured like a small
-real-time operating system.
+A **preemptible, resumable LLM inference runtime** in Rust, structured like a
+small real-time operating system — plus a research line on interrupt-driven
+*branching* with a learned decision gate, and the pipeline that trains that gate.
 
-The core idea: an LLM generation should be a **task**, not a function call. When a
-higher-priority event arrives — a sensor interrupt, a user pressing *stop*, a tool
-result, a steering request — the runtime should:
+## The idea in 30 seconds
+
+A generation should be a **task**, not a function call. When a higher-priority
+event arrives — a sensor interrupt, a user pressing *stop*, a tool result, a
+steering request — the runtime should:
 
 1. **pause** the generation at a bounded point (a transformer layer boundary),
 2. **handle** the interrupt immediately, and
-3. **resume** with the attention state fully intact, recomputing nothing.
+3. **resume** with the attention state (the KV cache) fully intact, recomputing
+   nothing.
 
-This is exactly how an RTOS treats a hardware interrupt, with the KV cache
-playing the role of the register file.
+That is exactly how an RTOS treats a hardware interrupt, with the KV cache
+playing the role of the register file. On top of that primitives, the research
+line asks: *when an interrupt is a genuine fork point, should we explore a
+divergent branch or fold the context in?* — and trains a tiny model to make that
+call.
 
-## Key properties
+## Repository layout
 
-- **Bounded preemption latency** — interrupts are observed once per *layer*
-  (~sub-ms to few-ms), not once per token.
-- **Zero-loss resume** — pausing never recomputes past work; the KV cache is
-  *held*, not rebuilt.
-- **Backend-agnostic core** — scheduling and preemption are independent of the
-  compute backend (`Backend` trait; `std`-only core).
+```
+src/        the runtime (std-only core + candle/CUDA backends)
+examples/   measure_latency — preemption-latency harness
+tests/      preempt, KV fork-on-write, decision-gate, CUDA smoke tests
+training/   the fork/inject classifier (distill → train → export)
+docs/       design, scheduling, KV cache, measurements, decision gate, classifier
+```
 
-## Reading order
+## The runtime
 
-1. [`DESIGN.md`](DESIGN.md) — the architecture and the core arguments.
+A resumable `Session` (the "task"), a `Control` token polled once per layer (the
+"interrupt flag"), a priority/EDF `Scheduler` (the "kernel"), and a paged KV
+cache with copy-on-write fork (the "register file").
+
+- **Bounded preemption latency** — interrupts observed once per *layer*; the
+  `lm_head` is chunked so even the largest matmul is interruptible.
+- **Zero-loss resume** — pausing never recomputes past work.
+- **Backend-agnostic core** — `std`-only core; `candle-core` (CPU/CUDA) behind a
+  `Backend` trait.
+
+```bash
+cargo test                                    # core (std-only)
+cargo test --features candle                  # + candle backend
+cargo run --release --example measure_latency --features candle   # latency measurement
+```
+
+Features: `candle` (CPU backend), `cuda` (CUDA backend, `CandleBackend::cuda`).
+
+## The decision gate (research)
+
+On a *deliberation* interrupt (distinct from reaction interrupts like safety
+stop, which must never pay gate latency), a `Gate` decides **fold vs branch**:
+
+- `Action::Inject` — fold the context into the current path (no fork).
+- `Action::Branch` — fork a divergent path from the pre-interrupt state.
+
+The scheduler uses **snapshot-now, decide-later**: it takes a cheap copy-on-write
+fork at the exact pre-interrupt state, continues the original on the safe
+*inject* path, and spawns the branch only if the gate says so. See
+[`docs/decision-gate.md`](docs/decision-gate.md).
+
+## The classifier (trained gate)
+
+A small transformer encoder (~4–40M params) that implements `Gate`, trained by
+distilling a strong teacher LLM. See [`training/README.md`](training/README.md)
+and [`docs/classifier-training.md`](docs/classifier-training.md).
+
+```bash
+# on a GPU host (the DGX Spark):
+python training/distill.py --teacher Qwen/Qwen2.5-14B-Instruct --n 1000 --output data.jsonl
+python training/train.py --data data.jsonl --sweep --out runs   # pick the latency/accuracy knee
+```
+
+## Replication
+
+The distilled training data and the exact commands are captured in
+[`training/RUNBOOK.md`](training/RUNBOOK.md). The saved dataset lives at
+`training/data/fork_inject_examples.jsonl`.
+
+## Documentation
+
+1. [`DESIGN.md`](DESIGN.md) — the runtime architecture and core arguments.
 2. [`docs/scheduling.md`](docs/scheduling.md) — priorities, deadlines, priority inheritance.
 3. [`docs/kv-cache.md`](docs/kv-cache.md) — paged KV cache and fork-on-write branching.
-4. [`docs/measurements.md`](docs/measurements.md) — measured preemption latency on a real (candle) backend.
-
-## Quick start
-
-```bash
-cargo test                                    # core (std-only): proves preempt+resume
-cargo test --features candle                  # + candle-backend smoke tests
-cargo run --release --example measure_latency --features candle  # measured preemption latency
-```
-
-```rust
-use preempt::*;
-
-// 1. A backend executes the actual math (here: a deterministic stub).
-let backend = DummyBackend::new(/* n_layers */ 4, /* hidden */ 16, /* kv_dim */ 8, /* vocab */ 8);
-
-// 2. A session is a resumable generation.
-let mut session = Session::new(0, backend, vec![1, 2, 3], SessionConfig {
-    max_new_tokens: 8,
-    temperature: 0.0,
-    seed: 42,
-});
-
-// 3. Drive it; it can be preempted and resumed at any layer boundary.
-let control = Control::new();
-loop {
-    match session.run(&control, TimeBudget::none()) {
-        Yield::Token { id } => println!("token {id}"),
-        Yield::Preempted => { /* handle interrupt, then resume */ }
-        Yield::Finished => break,
-        _ => {}
-    }
-}
-```
-
-## Docker
-
-A multi-stage image builds the crate, runs the test suite, and ships a minimal
-runtime with the measurement runner.
-
-```bash
-docker build -t preempt .                    # build the runtime image
-docker run --rm preempt                      # run the latency measurement (default config)
-docker run --rm preempt 512 8 8 32000 500 1 4096   # custom: hidden layers heads vocab samples interval chunk
-docker build --target test -t preempt:test . # build AND run the full test suite (fails on failure)
-```
-
-## CUDA (GPU)
-
-The CUDA backend is **sketched, not yet build-validated** (needs a GPU host with
-a CUDA toolchain). It reuses `CandleBackend` on `Device::Cuda` — weights,
-residuals, and the KV cache stay on-device; only the logits cross to the host.
-
-```bash
-# native (on a GPU host):
-cargo test --features cuda                       # runs tests/cuda.rs on device 0
-cargo run --release --example measure_latency --features cuda 768 12 12 32000 500 1 4096 0
-
-# docker (on a GPU host with nvidia-container-toolkit):
-docker build -f Dockerfile.cuda -t preempt:cuda .
-docker run --gpus all --rm preempt:cuda 768 12 12 32000 500 1 4096 0
-docker build -f Dockerfile.cuda --target test -t preempt:cuda-test .
-```
-
-Notes for the GPU station: adjust `CUDA_VERSION` in `Dockerfile.cuda` to the
-host driver, and set a compute-capability flag if candle's kernels need a
-specific arch. The per-layer `synchronize()` gives correct (but serialized)
-timing; pipelining with CUDA streams is roadmap item 9.
+4. [`docs/measurements.md`](docs/measurements.md) — measured preemption latency (CPU + tiled `lm_head`).
+5. [`docs/decision-gate.md`](docs/decision-gate.md) — the fork/inject gate and its plumbing.
+6. [`docs/classifier-training.md`](docs/classifier-training.md) — the classifier pipeline.
 
 ## Status
 
-Resumable decode loop, control token, scheduler, paged KV cache with copy-on-write
-fork, a deterministic reference backend, a `candle-core` backend (feature
-`candle`) with a measured preemption-latency distribution, a tiled `lm_head`
-(item 7), and a sketched CUDA backend (item 8, build validation pending a GPU
-host). See the roadmap in [`DESIGN.md`](DESIGN.md#10-roadmap).
+Runtime (resumable decode, scheduler, paged KV + COW fork, tiled `lm_head`,
+candle CPU/CUDA backends, measured latency) — complete. Decision-gate plumbing —
+complete on `research/decision-gate`. Classifier — training pipeline written,
+being trained on the DGX Spark.
 
 ## License
 
