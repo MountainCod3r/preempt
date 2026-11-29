@@ -71,13 +71,31 @@ the `params / acc / precision / recall / latency` table for picking the knee.
 
 | preset | params | val acc | precision | recall | latency (ms) |
 |---|---|---|---|---|---|
-| micro | 4.53M | *pending* | *pending* | *pending* | *pending* |
-| tiny | 7.69M | *pending* | *pending* | *pending* | *pending* |
-| small | 22.46M | *pending* | *pending* | *pending* | *pending* |
-| base | 40.96M | *pending* | *pending* | *pending* | *pending* |
+| micro | 4.53M | 0.433 | 0.804 | 0.327 | 0.45 |
+| tiny | 7.69M | 0.713 | 0.765 | 0.894 | 0.71 |
+| small | 22.46M | 0.487 | 0.800 | 0.425 | 1.65 |
+| base | 40.96M | 0.753 | 0.753 | 1.000 | 2.93 |
+
+Latency is batch-1 on the GB10 GPU. Even `base` (2.93 ms) is ~10× faster than
+laya's ~33 ms; `tiny` (0.71 ms) is ~46× faster.
+
+### Findings (first pass — needs a tuning iteration)
+
+1. **Label skew.** The teacher labeled 798/1000 *branch* vs 202 *fold* — backwards
+   for a gate whose job is to *limit* branching. Class weighting was added to the
+   loss, but the skew still dominates.
+2. **Non-monotonic accuracy.** `small` (0.487) underperforms `tiny` (0.713) — the
+   larger models aren't converging in 5 epochs on 850 examples.
+3. **`base` collapses to "always branch"** (recall 1.000). It found the trivial
+   80%-accuracy solution and the weighting wasn't enough to stop it.
+
+Next steps: rebalance the labels (or prompt the teacher for a real fold/branch
+mix), train longer with a proper LR schedule, and pick the decision threshold on
+the val set (the weighted loss shifts it away from 0.5).
 
 *The knee — where accuracy plateaus while latency keeps rising — is the
-recommended serving size.*
+recommended serving size. On this data the knee is not yet meaningful (accuracy
+is non-monotonic); re-tune before choosing a serving size.*
 
 ## Reproducibility caveat
 

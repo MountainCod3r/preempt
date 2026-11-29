@@ -20,6 +20,7 @@ import os
 import random
 import statistics
 import time
+from collections import Counter
 
 import torch
 import torch.nn as nn
@@ -83,7 +84,13 @@ def train_one(
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     steps = len(train_dl) * epochs
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps)
-    loss_fn = nn.BCEWithLogitsLoss()
+    # Class-imbalance handling: the teacher labels are skewed (mostly "branch"),
+    # so down-weight the positive class by the fold/branch ratio.
+    counts = Counter(e["label"] for e in train_ds.examples)
+    pos_weight = torch.tensor(
+        [counts["fold"] / max(counts["branch"], 1)], device=device
+    )
+    loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     use_amp = device.startswith("cuda")
 
     model.train()
