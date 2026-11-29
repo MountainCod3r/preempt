@@ -6,10 +6,12 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::backend::Backend;
 use crate::control::{Control, Interrupt, TimeBudget};
+use crate::gate::{Action, Context, Deliberation, Gate, StubGate};
 use crate::session::{Session, SessionId, Yield};
 
 /// A ready-queue entry. [`BinaryHeap`] is a max-heap, so [`Ord`] is defined such
@@ -68,17 +70,39 @@ pub struct Scheduler<B: Backend> {
     ready: BinaryHeap<QueueEntry>,
     sessions: HashMap<SessionId, Session<B>>,
     paused: HashMap<SessionId, Session<B>>,
+    /// Finished sessions, retained for inspection (research: you want to see
+    /// what each branch produced).
+    finished: Vec<Session<B>>,
     counter: u64,
+    /// The decision gate consulted on [`Interrupt::Deliberate`].
+    gate: Arc<dyn Gate>,
+    /// Monotonic id generator for spawned branches.
+    next_id: SessionId,
 }
 
 impl<B: Backend> Scheduler<B> {
     pub fn new() -> Self {
+        Self::with_gate(Arc::new(StubGate::new()))
+    }
+
+    /// Build a scheduler with a specific gate (the research seam: swap
+    /// [`StubGate`] for a real decision model such as laya).
+    pub fn with_gate(gate: Arc<dyn Gate>) -> Self {
         Scheduler {
             ready: BinaryHeap::new(),
             sessions: HashMap::new(),
             paused: HashMap::new(),
+            finished: Vec::new(),
             counter: 0,
+            gate,
+            next_id: 1,
         }
+    }
+
+    fn next_session_id(&mut self) -> SessionId {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
     }
 
     /// Register a session and make it runnable.
@@ -87,6 +111,26 @@ impl<B: Backend> Scheduler<B> {
         self.counter += 1;
         self.sessions.insert(session.id, session);
         self.ready.push(entry);
+    }
+
+    /// Number of live (runnable) sessions.
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Borrow a session by id.
+    pub fn get(&self, id: SessionId) -> Option<&Session<B>> {
+        self.sessions.get(&id)
+    }
+
+    /// Iterate over live sessions.
+    pub fn iter_sessions(&self) -> impl Iterator<Item = &Session<B>> {
+        self.sessions.values()
+    }
+
+    /// Finished sessions, retained for inspection.
+    pub fn finished_sessions(&self) -> &[Session<B>] {
+        &self.finished
     }
 
     pub fn has_ready(&self) -> bool {
@@ -108,7 +152,7 @@ impl<B: Backend> Scheduler<B> {
             .remove(&entry.id)
             .expect("ready entry without a session");
         match session.run(ctl, budget) {
-            Yield::Finished => { /* drop the session */ }
+            Yield::Finished => self.finished.push(session),
             _ => self.requeue(session),
         }
     }
@@ -176,6 +220,56 @@ impl<B: Backend> Scheduler<B> {
                     self.counter += 1;
                     self.sessions.insert(session, s);
                     self.ready.push(entry);
+                }
+            }
+            Interrupt::Deliberate { session, question } => {
+                self.deliberate(session, question);
+            }
+        }
+    }
+
+    /// Handle a deliberation interrupt: snapshot the session (cheap fork), ask
+    /// the gate whether to fold in or branch, and act on the verdict.
+    ///
+    /// "Snapshot now, decide later": the snapshot is taken at the exact
+    /// pre-interrupt state, so a later `Branch` decision can fork from the right
+    /// point even though the gate ran (and the original continued) in between.
+    fn deliberate(&mut self, session: SessionId, question: Deliberation) {
+        if !self.sessions.contains_key(&session) {
+            return;
+        }
+
+        // Allocate the branch id up front (the fork needs one); on `Inject` it
+        // is simply unused.
+        let branch_id = self.next_session_id();
+        let snapshot = self.sessions.get(&session).map(|s| s.fork(branch_id));
+
+        let context = self.sessions.get(&session).map_or_else(
+            || Context {
+                generated_tokens: Vec::new(),
+            },
+            |s| Context {
+                generated_tokens: s.generated().to_vec(),
+            },
+        );
+
+        let decision = self.gate.decide(&question, &context);
+
+        // Fold any injected context into the original path regardless; the
+        // branch (if any) explores the *pre-interrupt* state without it.
+        if let Some(s) = self.sessions.get_mut(&session) {
+            if let Some(tokens) = &question.inject {
+                s.inject(tokens);
+            }
+        }
+
+        match decision.action {
+            Action::Inject => {
+                // Keep the single path; drop the snapshot.
+            }
+            Action::Branch => {
+                if let Some(branch) = snapshot {
+                    self.spawn(branch);
                 }
             }
         }

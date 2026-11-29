@@ -43,4 +43,14 @@ pub trait Backend {
     /// Chunks tile the vocabulary exactly, so concatenating them reconstructs
     /// the full logits vector.
     fn logits_chunk(&self, i: usize) -> Vec<f32>;
+
+    /// Fork this backend: an independent copy that shares immutable state
+    /// (weights, past KV) and diverges on subsequent writes (copy-on-write).
+    ///
+    /// This is the branching primitive: a fork is cheap (it shares the KV cache)
+    /// and only copies blocks on the first divergent write. Diagnostic
+    /// counters/timings are reset for the new branch.
+    fn fork(&self) -> Self
+    where
+        Self: Sized;
 }

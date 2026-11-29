@@ -37,6 +37,7 @@
 pub mod backend;
 pub mod control;
 pub mod dummy;
+pub mod gate;
 pub mod kv;
 pub mod scheduler;
 pub mod session;
@@ -47,6 +48,7 @@ pub mod candle_backend;
 pub use backend::Backend;
 pub use control::{Control, Interrupt, InterruptQueue, TimeBudget};
 pub use dummy::DummyBackend;
+pub use gate::{Action, Context, Decision, Deliberation, Gate, StubGate};
 pub use kv::{KvHandle, BLOCK_TOKENS};
 pub use scheduler::Scheduler;
 pub use session::{DecodeState, Rng, Session, SessionConfig, SessionId, Yield};

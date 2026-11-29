@@ -134,6 +134,27 @@ impl<B: Backend> Session<B> {
         self
     }
 
+    /// Fork this session at its current state: an independent copy that shares
+    /// the attention state (KV cache, via the backend's `fork`) and diverges on
+    /// subsequent writes. The fork inherits the exact `(position, layer, rng)`
+    /// context, so running it continues the generation rather than restarting it.
+    pub fn fork(&self, new_id: SessionId) -> Session<B> {
+        Session {
+            id: new_id,
+            backend: self.backend.fork(),
+            seq: self.seq.clone(),
+            prompt_len: self.prompt_len,
+            pos: self.pos,
+            eos: self.eos,
+            force_stop: self.force_stop,
+            state: self.state.clone(),
+            rng: self.rng.clone(),
+            config: self.config,
+            priority: self.priority,
+            deadline: self.deadline,
+        }
+    }
+
     pub fn state(&self) -> &DecodeState {
         &self.state
     }

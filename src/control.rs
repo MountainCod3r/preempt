@@ -72,6 +72,13 @@ pub enum Interrupt {
         priority: i32,
         deadline: Option<Instant>,
     },
+    /// A deliberation interrupt: consult the decision gate to either fold
+    /// context into the current path or fork a divergent branch. (Research —
+    /// see `docs/decision-gate.md`.)
+    Deliberate {
+        session: SessionId,
+        question: crate::gate::Deliberation,
+    },
     /// Move a session out of the ready queue.
     Pause { session: SessionId },
     /// Move a paused session back into the ready queue.

@@ -48,6 +48,7 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
 struct Layer {
     w_qkv: Tensor, // [hidden, 3*hidden]
     w_o: Tensor,   // [hidden, hidden]
@@ -147,7 +148,7 @@ impl CandleBackend {
         } else {
             cfg.logits_chunk_size
         };
-        let n_chunks = (cfg.vocab + chunk_size - 1) / chunk_size;
+        let n_chunks = cfg.vocab.div_ceil(chunk_size);
         let mut lm_chunks = Vec::with_capacity(n_chunks);
         for i in 0..n_chunks {
             let start = i * chunk_size;
@@ -304,5 +305,27 @@ impl Backend for CandleBackend {
             .unwrap();
         self.logits_times.borrow_mut().push(t0.elapsed());
         out
+    }
+
+    fn fork(&self) -> Self {
+        // Candle tensors are Arc-backed, so cloning is shallow; the KV cache
+        // grows via `Tensor::cat`, which never mutates in place, so a fork
+        // shares past state and diverges on the next append (implicit COW).
+        CandleBackend {
+            cfg: self.cfg,
+            head_dim: self.head_dim,
+            device: self.device.clone(),
+            embed: self.embed.clone(),
+            layers: self.layers.clone(),
+            final_norm: self.final_norm.clone(),
+            lm_chunks: self.lm_chunks.clone(),
+            residual: self.residual.clone(),
+            k_cache: self.k_cache.clone(),
+            v_cache: self.v_cache.clone(),
+            pending_steer: self.pending_steer.clone(),
+            // Diagnostics are reset for the new branch.
+            layer_times: Vec::new(),
+            logits_times: std::cell::RefCell::new(Vec::new()),
+        }
     }
 }

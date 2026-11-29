@@ -117,9 +117,27 @@ impl Backend for DummyBackend {
         self.logits_chunk_invocations.fetch_add(1, Ordering::Relaxed);
         let res = self.residual.as_ref().expect("logits before forward pass");
         // ceil(vocab / chunks): chunks tile [0, vocab) exactly.
-        let cs = (self.vocab + self.logits_chunks - 1) / self.logits_chunks;
+        let cs = self.vocab.div_ceil(self.logits_chunks);
         let start = i * cs;
         let end = (start + cs).min(self.vocab);
         res[start..end].to_vec()
+    }
+
+    fn fork(&self) -> Self {
+        DummyBackend {
+            n_layers: self.n_layers,
+            hidden: self.hidden,
+            kv_dim: self.kv_dim,
+            vocab: self.vocab,
+            logits_chunks: self.logits_chunks,
+            residual: self.residual.clone(),
+            // COW: the fork shares the KV blocks and copies only on write.
+            kv: self.kv.fork(),
+            pending_steer: self.pending_steer.clone(),
+            invocations: AtomicUsize::new(self.invocations.load(Ordering::Relaxed)),
+            logits_chunk_invocations: AtomicUsize::new(
+                self.logits_chunk_invocations.load(Ordering::Relaxed),
+            ),
+        }
     }
 }
