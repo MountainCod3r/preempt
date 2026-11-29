@@ -1,0 +1,7 @@
+# Training the fork/inject classifier
+
+torch>=2.5
+tokenizers>=0.20
+transformers>=4.46   # only needed by distill.py (the teacher LLM)
+onnx>=1.16
+numpy

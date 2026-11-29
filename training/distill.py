@@ -1,0 +1,153 @@
+"""Distillation: generate fork/inject labels with a strong teacher LLM.
+
+Two phases, both driven by the teacher:
+
+1. *generate* — invent a diverse set of `(context, question)` examples (agents
+   mid-task + interruptions), so we get variety rather than hand-written cases.
+2. *label* — for each example, ask the teacher to decide fold vs branch, with a
+   confidence and a one-line rationale.
+
+Run on the DGX Spark against a strong instruct model (32B+ recommended; a 32B
+fits in bf16 in 128 GB, larger needs fp8/4-bit quantization):
+
+    python distill.py --teacher Qwen/Qwen2.5-32B-Instruct --n 2000 --output data.jsonl
+
+`transformers` is used for the teacher here; swap in vLLM (or any OpenAI-
+compatible endpoint) behind the `Teacher.complete` method for higher throughput.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+
+
+GENERATE_PROMPT = """\
+You are generating training data for an agent's decision gate. Invent {n} diverse, \
+realistic examples of an autonomous agent that is mid-task (researching, coding, \
+planning, answering, triaging) when an interruption arrives.
+
+An interruption is one of two kinds, and you should produce a healthy mix of both:
+- FOLD: new information/context that the agent should simply incorporate and continue on \
+its current path.
+- BRANCH: a genuine fork point — a contradiction, an ambiguity, a surprising result, or a \
+competing interpretation that is worth exploring as a *separate divergent path*.
+
+For each example emit a JSON object with exactly two keys:
+- "context": the agent's current task, what it has produced or decided so far, and its goal.
+- "question": the typed decision question posed to the gate (e.g. "A tool returned ... \
+Should the agent fold this into its current path, or fork a divergent branch?").
+
+Return ONLY a JSON array of {n} objects, nothing else."""
+
+
+LABEL_PROMPT = """\
+You are labeling examples for an agent's decision gate. For each example, decide whether \
+the interruption should be FOLDED into the current path (label "fold") or whether it is a \
+genuine fork point worth exploring as a divergent branch (label "branch").
+
+Guidance:
+- "fold": the interruption adds context; the agent can incorporate it and continue on one path.
+- "branch": the interruption reveals a real ambiguity, contradiction, or alternative worth \
+exploring separately.
+
+For each example emit a JSON object with three keys:
+- "label": "fold" or "branch",
+- "confidence": a number 0.0 to 1.0 for how sure you are,
+- "reason": one short sentence.
+
+Input (JSON array):
+{examples}
+
+Return a JSON array with one object per input example, in the same order. Nothing else."""
+
+
+class Teacher:
+    """Minimal wrapper around a local instruct model via `transformers`.
+
+    Override `complete` to use vLLM or an HTTP endpoint instead.
+    """
+
+    def __init__(self, model_id: str) -> None:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer, pipeline
+
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id, torch_dtype=torch.bfloat16, device_map="auto"
+        )
+        self.pipe = pipeline("text-generation", model=model, tokenizer=self.tokenizer)
+
+    def complete(self, prompt: str, max_new_tokens: int = 512) -> str:
+        out = self.pipe(
+            prompt,
+            max_new_tokens=max_new_tokens,
+            do_sample=True,
+            temperature=0.7,
+            top_p=0.95,
+            return_full_text=False,
+        )[0]["generated_text"]
+        return out
+
+
+def extract_json_list(text: str):
+    """Pull the first JSON array out of model output, tolerating markdown fences
+    and trailing prose. Raises ValueError if nothing parses."""
+    text = text.strip()
+    text = re.sub(r"^```(?:json)?", "", text).strip()
+    text = re.sub(r"```$", "", text).strip()
+    start = text.find("[")
+    if start != -1:
+        end = text.rfind("]")
+        if end > start:
+            try:
+                return json.loads(text[start : end + 1])
+            except json.JSONDecodeError:
+                pass
+    raise ValueError(f"no JSON array found in: {text[:200]!r}")
+
+
+def generate_scenarios(teacher: Teacher, n: int) -> list[dict]:
+    raw = teacher.complete(GENERATE_PROMPT.format(n=n), max_new_tokens=2048)
+    return extract_json_list(raw)
+
+
+def label_examples(teacher: Teacher, examples: list[dict], chunk: int = 20) -> list[dict]:
+    labeled = []
+    for i in range(0, len(examples), chunk):
+        batch = examples[i : i + chunk]
+        raw = teacher.complete(LABEL_PROMPT.format(examples=json.dumps(batch)), max_new_tokens=2048)
+        labels = extract_json_list(raw)
+        if len(labels) != len(batch):
+            raise ValueError(f"teacher returned {len(labels)} labels for {len(batch)} examples")
+        for ex, lab in zip(batch, labels):
+            assert lab["label"] in ("fold", "branch"), lab
+            labeled.append({**ex, **lab})
+    return labeled
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Distill fork/inject labels from a teacher LLM.")
+    ap.add_argument("--teacher", required=True, help="HF model id of the teacher instruct model.")
+    ap.add_argument("--n", type=int, default=2000, help="number of examples to generate.")
+    ap.add_argument("--chunk", type=int, default=20, help="examples per labeling request.")
+    ap.add_argument("--output", default="data.jsonl", help="output JSONL path.")
+    args = ap.parse_args()
+
+    teacher = Teacher(args.teacher)
+    print(f"generating {args.n} scenarios with {args.teacher} ...")
+    examples = generate_scenarios(teacher, args.n)
+    print(f"labeling {len(examples)} examples ...")
+    labeled = label_examples(teacher, examples, args.chunk)
+
+    with open(args.output, "w", encoding="utf-8") as f:
+        for ex in labeled:
+            f.write(json.dumps(ex, ensure_ascii=False) + "\n")
+    n_branch = sum(1 for ex in labeled if ex["label"] == "branch")
+    print(f"wrote {len(labeled)} examples to {args.output} ({n_branch} branch, "
+          f"{len(labeled) - n_branch} fold)")
+
+
+if __name__ == "__main__":
+    main()
