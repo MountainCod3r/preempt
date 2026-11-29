@@ -15,6 +15,9 @@ candle-core = { version = "0.11.1", optional = true }
 [features]
 default = []
 candle = ["dep:candle-core"]
+# CUDA backend: `CandleBackend::cuda(cfg, ordinal)`. Requires a CUDA toolchain
+# (nvcc) at build time and a GPU at run time. Validate on a GPU host.
+cuda = ["candle", "candle-core/cuda"]
 
 [[example]]
 name = "measure_latency"

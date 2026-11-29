@@ -75,16 +75,35 @@ docker run --rm preempt 512 8 8 32000 500 1 4096   # custom: hidden layers heads
 docker build --target test -t preempt:test . # build AND run the full test suite (fails on failure)
 ```
 
-For a GPU station, once a CUDA backend lands: base the builder on a CUDA devel
-image, pass `--build-arg FEATURES="candle,cuda"`, base the runtime on a CUDA
-runtime image, and run with `--gpus all`.
+## CUDA (GPU)
+
+The CUDA backend is **sketched, not yet build-validated** (needs a GPU host with
+a CUDA toolchain). It reuses `CandleBackend` on `Device::Cuda` — weights,
+residuals, and the KV cache stay on-device; only the logits cross to the host.
+
+```bash
+# native (on a GPU host):
+cargo test --features cuda                       # runs tests/cuda.rs on device 0
+cargo run --release --example measure_latency --features cuda 768 12 12 32000 500 1 4096 0
+
+# docker (on a GPU host with nvidia-container-toolkit):
+docker build -f Dockerfile.cuda -t preempt:cuda .
+docker run --gpus all --rm preempt:cuda 768 12 12 32000 500 1 4096 0
+docker build -f Dockerfile.cuda --target test -t preempt:cuda-test .
+```
+
+Notes for the GPU station: adjust `CUDA_VERSION` in `Dockerfile.cuda` to the
+host driver, and set a compute-capability flag if candle's kernels need a
+specific arch. The per-layer `synchronize()` gives correct (but serialized)
+timing; pipelining with CUDA streams is roadmap item 9.
 
 ## Status
 
 Resumable decode loop, control token, scheduler, paged KV cache with copy-on-write
-fork, a deterministic reference backend, and a `candle-core` backend (feature
-`candle`) with a measured preemption-latency distribution. See the roadmap in
-[`DESIGN.md`](DESIGN.md#10-roadmap).
+fork, a deterministic reference backend, a `candle-core` backend (feature
+`candle`) with a measured preemption-latency distribution, a tiled `lm_head`
+(item 7), and a sketched CUDA backend (item 8, build validation pending a GPU
+host). See the roadmap in [`DESIGN.md`](DESIGN.md#10-roadmap).
 
 ## License
 

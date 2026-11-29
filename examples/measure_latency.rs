@@ -13,6 +13,9 @@
 //! Usage:
 //!   cargo run --release --example measure_latency --features candle \
 //!     [hidden] [n_layers] [n_heads] [vocab] [samples] [interval_ms] [lm_head_chunk]
+//!
+//! With `--features cuda`, an 8th arg selects a CUDA device ordinal (e.g. `0`);
+//! omit it to run on CPU.
 
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -48,6 +51,21 @@ fn print_stats(name: &str, values: &[f64]) {
     );
 }
 
+// Device selection: with the `cuda` feature, an 8th arg selects a CUDA device
+// ordinal (omitted => CPU). Without the feature, the CPU path is used.
+#[cfg(feature = "cuda")]
+fn build_backend(cfg: CandleConfig, args: &[String]) -> CandleBackend {
+    match args.get(8).and_then(|a| a.parse::<usize>().ok()) {
+        Some(ordinal) => CandleBackend::cuda(cfg, ordinal).expect("CUDA device unavailable"),
+        None => CandleBackend::new(cfg),
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+fn build_backend(cfg: CandleConfig, _args: &[String]) -> CandleBackend {
+    CandleBackend::new(cfg)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let get = |i: usize, d: usize| args.get(i).and_then(|a| a.parse().ok()).unwrap_or(d);
@@ -65,7 +83,7 @@ fn main() {
 
     let mut cfg = CandleConfig::new(n_layers, hidden, n_heads, vocab);
     cfg.logits_chunk_size = chunk;
-    let backend = CandleBackend::new(cfg);
+    let backend = build_backend(cfg, &args);
     let mut session = Session::new(
         0,
         backend,

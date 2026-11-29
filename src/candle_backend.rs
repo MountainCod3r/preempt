@@ -76,12 +76,12 @@ pub struct CandleBackend {
     logits_times: std::cell::RefCell<Vec<Duration>>,
 }
 
-fn rand(shape: (usize, usize)) -> Result<Tensor> {
-    Tensor::rand(-0.02f32, 0.02f32, shape, &Device::Cpu)
+fn rand(shape: (usize, usize), device: &Device) -> Result<Tensor> {
+    Tensor::rand(-0.02f32, 0.02f32, shape, device)
 }
 
-fn rand1(shape: (usize,)) -> Result<Tensor> {
-    Tensor::rand(-0.02f32, 0.02f32, shape, &Device::Cpu)
+fn rand1(shape: (usize,), device: &Device) -> Result<Tensor> {
+    Tensor::rand(-0.02f32, 0.02f32, shape, device)
 }
 
 fn rms_norm(x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor> {
@@ -110,25 +110,29 @@ fn sigmoid(x: &Tensor) -> Result<Tensor> {
 }
 
 impl CandleBackend {
-    pub fn new(cfg: Config) -> Self {
+    /// Build a backend on the given device (CPU or CUDA).
+    ///
+    /// This is the only constructor that touches tensors: everything is created
+    /// directly on `device`, so a CUDA backend keeps weights, residuals, and the
+    /// KV cache on-device for the whole forward pass.
+    pub fn new_on(cfg: Config, device: Device) -> Self {
         assert_eq!(cfg.hidden % cfg.n_heads, 0, "hidden must be divisible by n_heads");
         let head_dim = cfg.hidden / cfg.n_heads;
         let intermediate = if cfg.intermediate == 0 { 4 * cfg.hidden } else { cfg.intermediate };
-        let device = Device::Cpu;
 
-        let embed = rand((cfg.vocab, cfg.hidden)).unwrap();
+        let embed = rand((cfg.vocab, cfg.hidden), &device).unwrap();
         let mut layers = Vec::with_capacity(cfg.n_layers);
         let mut k_cache = Vec::with_capacity(cfg.n_layers);
         let mut v_cache = Vec::with_capacity(cfg.n_layers);
         for _ in 0..cfg.n_layers {
             layers.push(Layer {
-                w_qkv: rand((cfg.hidden, 3 * cfg.hidden)).unwrap(),
-                w_o: rand((cfg.hidden, cfg.hidden)).unwrap(),
-                w_gate: rand((cfg.hidden, intermediate)).unwrap(),
-                w_up: rand((cfg.hidden, intermediate)).unwrap(),
-                w_down: rand((intermediate, cfg.hidden)).unwrap(),
-                norm1: rand1((cfg.hidden,)).unwrap(),
-                norm2: rand1((cfg.hidden,)).unwrap(),
+                w_qkv: rand((cfg.hidden, 3 * cfg.hidden), &device).unwrap(),
+                w_o: rand((cfg.hidden, cfg.hidden), &device).unwrap(),
+                w_gate: rand((cfg.hidden, intermediate), &device).unwrap(),
+                w_up: rand((cfg.hidden, intermediate), &device).unwrap(),
+                w_down: rand((intermediate, cfg.hidden), &device).unwrap(),
+                norm1: rand1((cfg.hidden,), &device).unwrap(),
+                norm2: rand1((cfg.hidden,), &device).unwrap(),
             });
             k_cache.push(None);
             v_cache.push(None);
@@ -137,7 +141,7 @@ impl CandleBackend {
         // Slice the lm_head into contiguous chunks up front, so `logits_chunk`
         // always multiplies against a dense matrix (a `narrow` view is strided
         // and can fall off the GEMM fast path).
-        let lm_head = rand((cfg.hidden, cfg.vocab)).unwrap();
+        let lm_head = rand((cfg.hidden, cfg.vocab), &device).unwrap();
         let chunk_size = if cfg.logits_chunk_size == 0 || cfg.logits_chunk_size >= cfg.vocab {
             cfg.vocab
         } else {
@@ -150,6 +154,7 @@ impl CandleBackend {
             let end = (start + chunk_size).min(cfg.vocab);
             lm_chunks.push(lm_head.narrow(1, start, end - start).unwrap().contiguous().unwrap());
         }
+        let final_norm = rand1((cfg.hidden,), &device).unwrap();
 
         CandleBackend {
             cfg,
@@ -157,7 +162,7 @@ impl CandleBackend {
             device,
             embed,
             layers,
-            final_norm: rand1((cfg.hidden,)).unwrap(),
+            final_norm,
             lm_chunks,
             residual: None,
             k_cache,
@@ -166,6 +171,21 @@ impl CandleBackend {
             layer_times: Vec::new(),
             logits_times: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    /// Build a CPU backend.
+    pub fn new(cfg: Config) -> Self {
+        Self::new_on(cfg, Device::Cpu)
+    }
+
+    /// Build a CUDA backend on device `ordinal` (requires the `cuda` feature).
+    ///
+    /// Compile with `--features cuda` and a CUDA toolchain; validate on a GPU
+    /// host. The forward pass and KV cache stay on-device; only the (small)
+    /// logits vector crosses back to the host each token.
+    #[cfg(feature = "cuda")]
+    pub fn cuda(cfg: Config, ordinal: usize) -> candle_core::Result<Self> {
+        Ok(Self::new_on(cfg, Device::new_cuda(ordinal)?))
     }
 
     /// Per-layer wall-clock durations recorded during the last forward pass.
@@ -257,6 +277,10 @@ impl Backend for CandleBackend {
         self.residual = Some(h);
         self.k_cache[layer] = Some(k_cache);
         self.v_cache[layer] = Some(v_cache);
+        // On CUDA the kernels launch asynchronously; synchronize so the recorded
+        // layer time reflects actual execution (and a preempted layer is truly
+        // quiescent before the scheduler resumes or switches). A no-op on CPU.
+        self.device.synchronize().unwrap();
         self.layer_times.push(t0.elapsed());
         layer + 1 == self.cfg.n_layers
     }

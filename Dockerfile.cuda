@@ -1,0 +1,54 @@
+# syntax=docker/dockerfile:1.7
+
+# ---------------------------------------------------------------------------
+# Preempt — CUDA build.
+#
+# SKETCH, not yet validated (no GPU on the authoring machine). Build and run on
+# a GPU host with the NVIDIA container toolkit:
+#
+#   docker build -f Dockerfile.cuda -t preempt:cuda .
+#   docker run --gpus all --rm preempt:cuda [args...]
+#   docker build -f Dockerfile.cuda --target test -t preempt:cuda-test .
+#
+# Adjust CUDA_VERSION to match the host driver. If candle's CUDA kernels need a
+# specific compute capability, set it via the build arg (see below).
+# ---------------------------------------------------------------------------
+
+ARG CUDA_VERSION=12.4.0
+ARG RUST_VERSION=1.98
+
+# ---- builder ---------------------------------------------------------------
+FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu22.04 AS builder
+
+# Install the Rust toolchain via rustup (no official rust+cuda image exists).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl ca-certificates build-essential pkg-config && \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal && \
+    rm -rf /var/lib/apt/lists/*
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+WORKDIR /app
+
+# Warm the dependency cache: compiles candle-core and its CUDA kernels once.
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src examples && \
+    echo '// stub (dependency warm-up)' > src/lib.rs && \
+    echo 'fn main() {}' > examples/measure_latency.rs && \
+    cargo build --release --features cuda --example measure_latency
+
+# Build the real crate (touch sources so cargo rebuilds despite preserved mtimes).
+COPY . .
+RUN find src examples tests -type f -exec touch {} + && \
+    cargo build --release --features cuda --example measure_latency
+
+# ---- test ------------------------------------------------------------------
+FROM builder AS test
+RUN cargo test --features cuda
+
+# ---- runtime ----------------------------------------------------------------
+# CUDA runtime image (drivers + libcudart; no nvcc needed to run).
+FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu22.04 AS runtime
+COPY --from=builder /app/target/release/examples/measure_latency /usr/local/bin/measure_latency
+ENTRYPOINT ["/usr/local/bin/measure_latency"]
+CMD ["384", "8", "8", "32000", "500", "1", "4096"]
