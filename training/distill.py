@@ -7,10 +7,9 @@ Two phases, both driven by the teacher:
 2. *label* — for each example, ask the teacher to decide fold vs branch, with a
    confidence and a one-line rationale.
 
-Run on the DGX Spark against a strong instruct model (32B+ recommended; a 32B
-fits in bf16 in 128 GB, larger needs fp8/4-bit quantization):
+Run on the DGX Spark against a strong instruct model:
 
-    python distill.py --teacher Qwen/Qwen2.5-32B-Instruct --n 2000 --output data.jsonl
+    python distill.py --teacher Qwen/Qwen3.8-27B --n 3000 --output data.jsonl
 
 `transformers` is used for the teacher here; swap in vLLM (or any OpenAI-
 compatible endpoint) behind the `Teacher.complete` method for higher throughput.
@@ -85,9 +84,19 @@ class Teacher:
         self.pipe = pipeline("text-generation", model=model, tokenizer=self.tokenizer)
 
     def complete(self, prompt: str, max_new_tokens: int = 512) -> str:
-        # Wrap in the model's chat template so an instruct model sees the
-        # expected format (raw text materially degrades instruct-tuned models).
-        messages = [{"role": "user", "content": prompt}]
+        # Wrap in the chat template and pin the output format with a system
+        # message (bare JSON, no reasoning), so a reasoning-capable model (e.g.
+        # Qwen3.x) doesn't burn the token budget on a leading think block.
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a data-labeling assistant. Output only a bare JSON "
+                    "array. Do not explain, do not reason, do not use markdown fences."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ]
         text = self.tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True
         )
@@ -103,8 +112,9 @@ class Teacher:
 
 
 def extract_json_list(text: str):
-    """Pull a JSON array out of model output, tolerating markdown fences,
-    trailing prose, and *truncated* arrays (salvages every complete object)."""
+    """Pull a JSON array out of model output, tolerating markdown fences, a
+    leading reasoning block, trailing prose, and *truncated* arrays (salvages
+    every complete object)."""
     text = text.strip()
     text = re.sub(r"^```(?:json)?", "", text).strip()
     text = re.sub(r"```$", "", text).strip()
@@ -209,8 +219,10 @@ def main() -> None:
         for ex in labeled:
             f.write(json.dumps(ex, ensure_ascii=False) + "\n")
     n_branch = sum(1 for ex in labeled if ex["label"] == "branch")
-    print(f"wrote {len(labeled)} examples to {args.output} ({n_branch} branch, "
-          f"{len(labeled) - n_branch} fold)")
+    print(
+        f"wrote {len(labeled)} examples to {args.output} "
+        f"({n_branch} branch, {len(labeled) - n_branch} fold)"
+    )
 
 
 if __name__ == "__main__":
