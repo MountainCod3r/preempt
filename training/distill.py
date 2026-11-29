@@ -25,32 +25,36 @@ import re
 
 GENERATE_PROMPT = """\
 You are generating training data for an agent's decision gate. Invent {n} diverse, \
-realistic examples of an autonomous agent that is mid-task (researching, coding, \
-planning, answering, triaging) when an interruption arrives.
+realistic examples of an autonomous agent mid-task (researching, coding, planning, \
+answering, triaging) when an interruption (new information, a result, an event) arrives.
 
-An interruption is one of two kinds, and you should produce a healthy mix of both:
-- FOLD: new information/context that the agent should simply incorporate and continue on \
-its current path.
-- BRANCH: a genuine fork point — a contradiction, an ambiguity, a surprising result, or a \
-competing interpretation that is worth exploring as a *separate divergent path*.
+In real agent workflows MOST interruptions are FOLDS — new information the agent can \
+incorporate into its current plan without changing direction (a new fact, an updated \
+estimate, feedback that refines a choice). Only SOME are BRANCHES — events that genuinely \
+force a different approach (a contradiction that invalidates the plan, a competing \
+alternative, a discovery that changes the goal). Produce roughly 2/3 fold-able and 1/3 \
+branch-worthy interruptions.
 
 For each example emit a JSON object with exactly two keys:
-- "context": the agent's current task, what it has produced or decided so far, and its goal.
-- "question": the typed decision question posed to the gate (e.g. "A tool returned ... \
-Should the agent fold this into its current path, or fork a divergent branch?").
+- "context": the agent's task, what it has decided or produced so far, and its goal \
+(2-3 sentences).
+- "question": one sentence describing the interruption, ending with "Should the agent fold \
+this into its current path, or fork a divergent branch?".
 
-Return ONLY a JSON array of {n} objects, nothing else."""
+Make the fold/branch distinction clear from the text alone. Return ONLY a JSON array of \
+{n} objects, nothing else."""
 
 
 LABEL_PROMPT = """\
-You are labeling examples for an agent's decision gate. For each example, decide whether \
-the interruption should be FOLDED into the current path (label "fold") or whether it is a \
-genuine fork point worth exploring as a divergent branch (label "branch").
+You are labeling examples for an agent's decision gate. For each, decide whether the \
+interruption is a FOLD or a BRANCH.
 
-Guidance:
-- "fold": the interruption adds context; the agent can incorporate it and continue on one path.
-- "branch": the interruption reveals a real ambiguity, contradiction, or alternative worth \
-exploring separately.
+- "fold" (the DEFAULT): the interruption can be incorporated into the current plan without \
+changing the approach — new information, a refined estimate, feedback that adjusts a choice, \
+an extra detail. Label "fold" whenever the agent can simply incorporate it and continue.
+- "branch" (RARE): the interruption forces a fundamentally different approach or a separate \
+line of exploration — a contradiction that invalidates the plan, a competing alternative, a \
+discovery that changes the goal. Label "branch" only when the interruption cannot be folded in.
 
 For each example emit a JSON object with three keys:
 - "label": "fold" or "branch",
