@@ -99,40 +99,87 @@ class Teacher:
 
 
 def extract_json_list(text: str):
-    """Pull the first JSON array out of model output, tolerating markdown fences
-    and trailing prose. Raises ValueError if nothing parses."""
+    """Pull a JSON array out of model output, tolerating markdown fences,
+    trailing prose, and *truncated* arrays (salvages every complete object)."""
     text = text.strip()
     text = re.sub(r"^```(?:json)?", "", text).strip()
     text = re.sub(r"```$", "", text).strip()
     start = text.find("[")
-    if start != -1:
-        end = text.rfind("]")
-        if end > start:
-            try:
-                return json.loads(text[start : end + 1])
-            except json.JSONDecodeError:
-                pass
-    raise ValueError(f"no JSON array found in: {text[:200]!r}")
+    if start == -1:
+        raise ValueError(f"no JSON array found in: {text[:200]!r}")
+    end = text.rfind("]")
+    if end > start:
+        try:
+            return json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            pass
+    # Salvage a truncated array: parse complete objects in order.
+    objs = []
+    decoder = json.JSONDecoder()
+    i = start + 1
+    n = len(text)
+    while i < n:
+        while i < n and text[i] in " \t\r\n,":
+            i += 1
+        if i >= n or text[i] == "]":
+            break
+        try:
+            obj, i = decoder.raw_decode(text, i)
+            objs.append(obj)
+        except json.JSONDecodeError:
+            break
+    if objs:
+        return objs
+    raise ValueError(f"no parseable objects in: {text[:200]!r}")
 
 
-def generate_scenarios(teacher: Teacher, n: int, batch: int = 25) -> list[dict]:
+def complete_json_list(teacher: Teacher, prompt: str, max_new_tokens: int, retries: int = 3) -> list:
+    """Complete + parse, retrying on parse failure (transient truncation/format)."""
+    last = None
+    for attempt in range(retries):
+        raw = teacher.complete(prompt, max_new_tokens=max_new_tokens)
+        try:
+            return extract_json_list(raw)
+        except ValueError as e:
+            last = e
+            print(f"  parse failed (attempt {attempt + 1}/{retries}); retrying...", flush=True)
+    raise last
+
+
+def generate_scenarios(teacher: Teacher, n: int, batch: int = 10) -> list[dict]:
     examples: list[dict] = []
     while len(examples) < n:
         k = min(batch, n - len(examples))
-        raw = teacher.complete(GENERATE_PROMPT.format(n=k), max_new_tokens=2048)
-        examples.extend(extract_json_list(raw))
+        batch_examples = complete_json_list(
+            teacher, GENERATE_PROMPT.format(n=k), max_new_tokens=4096
+        )
+        examples.extend(batch_examples)
         print(f"  generated {len(examples)}/{n}", flush=True)
     return examples[:n]
 
 
-def label_examples(teacher: Teacher, examples: list[dict], chunk: int = 20) -> list[dict]:
-    labeled = []
+def label_examples(teacher: Teacher, examples: list[dict], chunk: int = 15) -> list[dict]:
+    labeled: list[dict] = []
     for i in range(0, len(examples), chunk):
         batch = examples[i : i + chunk]
-        raw = teacher.complete(LABEL_PROMPT.format(examples=json.dumps(batch)), max_new_tokens=2048)
-        labels = extract_json_list(raw)
-        if len(labels) != len(batch):
-            raise ValueError(f"teacher returned {len(labels)} labels for {len(batch)} examples")
+        labels = None
+        for attempt in range(3):
+            raw = teacher.complete(
+                LABEL_PROMPT.format(examples=json.dumps(batch)), max_new_tokens=4096
+            )
+            try:
+                labels = extract_json_list(raw)
+                if len(labels) == len(batch):
+                    break
+                print(
+                    f"  got {len(labels)}/{len(batch)} labels (attempt {attempt + 1}); retrying...",
+                    flush=True,
+                )
+            except ValueError:
+                print(f"  parse failed (attempt {attempt + 1}); retrying...", flush=True)
+            labels = None
+        if labels is None or len(labels) != len(batch):
+            raise ValueError("could not label a batch after retries")
         for ex, lab in zip(batch, labels):
             assert lab["label"] in ("fold", "branch"), lab
             labeled.append({**ex, **lab})
@@ -143,8 +190,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Distill fork/inject labels from a teacher LLM.")
     ap.add_argument("--teacher", required=True, help="HF model id of the teacher instruct model.")
     ap.add_argument("--n", type=int, default=2000, help="number of examples to generate.")
-    ap.add_argument("--chunk", type=int, default=20, help="examples per labeling request.")
-    ap.add_argument("--gen-batch", type=int, default=25, help="scenarios per generation request.")
+    ap.add_argument("--chunk", type=int, default=15, help="examples per labeling request.")
+    ap.add_argument("--gen-batch", type=int, default=10, help="scenarios per generation request.")
     ap.add_argument("--output", default="data.jsonl", help="output JSONL path.")
     args = ap.parse_args()
 

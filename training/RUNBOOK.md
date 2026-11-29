@@ -36,14 +36,15 @@ export HF_HOME="$HOME/.hf"
 
 nohup ../.venv/bin/python -u distill.py \
     --teacher Qwen/Qwen2.5-14B-Instruct \
-    --n 1000 --gen-batch 25 --chunk 20 \
+    --n 1000 --gen-batch 10 --chunk 15 \
     --output data.jsonl \
     < /dev/null > distill.log 2>&1 &
 ```
 
 - `--n 1000` — number of examples (synthetic agent-mid-task + interruption).
-- `--gen-batch 25` / `--chunk 20` — scenarios per generation call, examples per
-  labeling call (avoids hitting the token limit and teacher dropouts).
+- `--gen-batch 10` / `--chunk 15` — scenarios per generation call, examples per
+  labeling call (small batches + `extract_json_list` salvages truncated arrays
+  and retries, so the teacher's token-limit truncation doesn't crash the run).
 - `< /dev/null` — detach stdin so the SSH session closes (without it the
   `nohup` process inherits the SSH stdin and the launcher hangs).
 
