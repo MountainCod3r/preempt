@@ -45,6 +45,9 @@ pub mod session;
 #[cfg(feature = "candle")]
 pub mod candle_backend;
 
+#[cfg(feature = "ort")]
+pub mod gate_ort;
+
 pub use backend::Backend;
 pub use control::{Control, Interrupt, InterruptQueue, TimeBudget};
 pub use dummy::DummyBackend;
@@ -55,3 +58,6 @@ pub use session::{DecodeState, Rng, Session, SessionConfig, SessionId, Yield};
 
 #[cfg(feature = "candle")]
 pub use candle_backend::{CandleBackend, Config as CandleConfig};
+
+#[cfg(feature = "ort")]
+pub use gate_ort::{ContextRenderer, OrtGate, OrtGateError};

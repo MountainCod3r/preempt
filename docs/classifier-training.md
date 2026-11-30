@@ -86,10 +86,16 @@ laya's ~33 ms local.
 - `fork.onnx` — fixed `[1, max_len]` input, single `logits` output, opset 17,
 - `tokenizer.json` — the exact tokenizer, for identical Rust-side tokenization.
 
-The serving seam (next step) is an `OrtGate` behind the existing `Gate` trait:
-ONNX Runtime (`ort` crate) + `tokenizers` crate, CUDA EP on Blackwell, threshold
-+ abstain band → `Decision`. The one open integration detail is rendering
-`Context.generated_tokens` to text (needs the main model's detokenizer).
+The serving side is the `OrtGate` (feature `ort`) behind the existing `Gate`
+trait: ONNX Runtime (`ort` crate) + `tokenizers` crate, threshold + abstain band
+→ `Decision`. It is built (`src/gate_ort.rs`) and compiles against the real
+crates; the one seam a deployment must fill is [`OrtGate::with_renderer`] — the
+classifier is trained on *text*, so the main model's detokenizer must render
+`Context.generated_tokens` back to text. Run the gate test on the Spark with:
+
+```bash
+cargo test --features ort --test ort_gate   # from the repo root; or set ORT_MODEL/ORT_TOKENIZER
+```
 
 ## Abstain / calibration
 

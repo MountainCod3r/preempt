@@ -11,6 +11,9 @@ categories = ["concurrency", "science"]
 # The core is std-only and backend-agnostic. Real compute plugs in behind the
 # `Backend` trait via the optional `candle` feature.
 candle-core = { version = "0.11.1", optional = true }
+# The trained fork/inject classifier, served behind the `Gate` trait.
+ort = { version = "2.0.0-rc.9", optional = true }
+tokenizers = { version = "0.20", optional = true }
 
 [features]
 default = []
@@ -18,6 +21,9 @@ candle = ["dep:candle-core"]
 # CUDA backend: `CandleBackend::cuda(cfg, ordinal)`. Requires a CUDA toolchain
 # (nvcc) at build time and a GPU at run time. Validate on a GPU host.
 cuda = ["candle", "candle-core/cuda"]
+# ONNX Runtime gate: `OrtGate` loads the trained classifier (fork.onnx +
+# tokenizer.json) behind the `Gate` trait.
+ort = ["dep:ort", "dep:tokenizers"]
 
 [[example]]
 name = "measure_latency"

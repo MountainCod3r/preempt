@@ -49,7 +49,8 @@ cargo test --features candle                  # + candle backend
 cargo run --release --example measure_latency --features candle   # latency measurement
 ```
 
-Features: `candle` (CPU backend), `cuda` (CUDA backend, `CandleBackend::cuda`).
+Features: `candle` (CPU backend), `cuda` (CUDA backend, `CandleBackend::cuda`),
+`ort` (ONNX Runtime gate, `OrtGate`).
 
 ## The decision gate (research)
 
@@ -100,8 +101,9 @@ The distilled training data and the exact commands are captured in
 Runtime (resumable decode, scheduler, paged KV + COW fork, tiled `lm_head`,
 candle CPU/CUDA backends, measured latency) — complete. Decision-gate plumbing —
 complete on `research/decision-gate`. Classifier — trained on the DGX Spark
-(`small` preset: 0.79 AUROC @ 1.66 ms); the remaining step is serving it behind
-the `Gate` trait via an `OrtGate`.
+(`small` preset: 0.79 AUROC @ 1.66 ms); served behind the `Gate` trait via the
+`OrtGate` (feature `ort`) — load `fork.onnx` + `tokenizer.json`, supply the main
+model's detokenizer via `OrtGate::with_renderer`.
 
 ## License
 
