@@ -12,7 +12,17 @@ categories = ["concurrency", "science"]
 # `Backend` trait via the optional `candle` feature.
 candle-core = { version = "0.11.1", optional = true }
 # The trained fork/inject classifier, served behind the `Gate` trait.
-ort = { version = "2.0.0-rc.9", optional = true }
+# default-features = false + tls-rustls avoids native-tls -> openssl-sys, which
+# needs system libssl-dev headers that aarch64 hosts often lack.
+ort = { version = "2.0.0-rc.9", default-features = false, features = [
+    "std",
+    "ndarray",
+    "tracing",
+    "download-binaries",
+    "tls-rustls",
+    "copy-dylibs",
+    "api-31",
+], optional = true }
 tokenizers = { version = "0.20", optional = true }
 # Loading real Gemma 3 weights from safetensors shards.
 safetensors = { version = "0.8", optional = true }
@@ -40,6 +50,10 @@ required-features = ["candle"]
 [[example]]
 name = "gemma_parity"
 required-features = ["gemma-loader"]
+
+[[example]]
+name = "gemma_serve"
+required-features = ["gemma-loader", "ort"]
 
 [profile.release]
 lto = "thin"

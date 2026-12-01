@@ -138,11 +138,13 @@ complete on `research/decision-gate`. Classifier — trained on the DGX Spark
 `OrtGate` (feature `ort`) — load `fork.onnx` + `tokenizer.json`, supply the main
 model's detokenizer via `OrtGate::with_renderer`.
 
-Main-model integration: **complete through Stage 2b** — the Gemma-3-faithful
-decoder (RoPE + GQA + QK-norm + sliding-window + sandwich norms + GeGLU) loads
-the real Gemma 3 27B in bf16 and matches HF transformers' logits (same argmax).
-Remaining: wire the real backend into the scheduler + `OrtGate` end-to-end and
-measure per-layer preemption latency on the GPU.
+Main-model integration: **complete** — the Gemma-3-faithful decoder (RoPE + GQA
++ QK-norm + sliding-window + sandwich norms + GeGLU) loads the real Gemma 3 27B
+in bf16 and matches HF transformers' logits (same argmax). The full pipeline is
+wired end-to-end: `Scheduler` + `Deliberate` interrupt + the trained `OrtGate`
+(classifier) + the real backend + the main tokenizer as the gate's detokenizer,
+verified on the DGX Spark (generation + Branch decision + fork). Remaining:
+measure per-layer preemption latency on the GPU (the `cuda` backend).
 
 ## License
 

@@ -52,7 +52,14 @@ class MultiHeadAttention(nn.Module):
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         B, T, C = x.shape
-        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        # Explicit slicing rather than `.chunk(3, dim=-1)`: torch's ONNX
+        # exporter traces chunk to a `Split` node with a `num_outputs` attribute
+        # that ONNX Runtime rejects.
+        qkv = self.qkv(x)
+        d = qkv.shape[-1] // 3
+        q = qkv[..., :d]
+        k = qkv[..., d : 2 * d]
+        v = qkv[..., 2 * d :]
         q = q.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         k = k.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         v = v.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
