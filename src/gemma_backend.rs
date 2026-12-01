@@ -146,9 +146,9 @@ fn rand1(shape: (usize,), device: &Device) -> Tensor {
 }
 
 /// RMSNorm over the *last* dimension (works for both `[1, hidden]` and
-/// `[1, heads, 1, head_dim]`).
+/// `[1, heads, 1, head_dim]`). Dtype-preserving: the weight and input must
+/// share a dtype (they always do — both come from the same loaded/random set).
 fn rms_norm(x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor> {
-    let x = x.to_dtype(DType::F32)?;
     let dim = x.rank() - 1;
     let n = x.dim(dim)? as f64;
     let mean_sq = x.sqr()?.sum_keepdim(dim)?.affine(1.0 / n, 0.0)?;
@@ -173,8 +173,16 @@ fn gelu(x: &Tensor) -> Result<Tensor> {
 }
 
 /// Gemma 3 RoPE: `inv_freq[j] = 1/(base^(2j/head_dim)) / scaling`, then the
-/// cos/sin of `pos * inv_freq`, duplicated to full `head_dim` length.
-fn rope_cos_sin(base: f32, scaling: f32, pos: usize, head_dim: usize, device: &Device) -> (Tensor, Tensor) {
+/// cos/sin of `pos * inv_freq`, duplicated to full `head_dim` length, cast to
+/// the compute dtype.
+fn rope_cos_sin(
+    base: f32,
+    scaling: f32,
+    pos: usize,
+    head_dim: usize,
+    device: &Device,
+    dtype: DType,
+) -> (Tensor, Tensor) {
     let half = head_dim / 2;
     let mut cos = vec![0.0f32; head_dim];
     let mut sin = vec![0.0f32; head_dim];
@@ -189,8 +197,8 @@ fn rope_cos_sin(base: f32, scaling: f32, pos: usize, head_dim: usize, device: &D
         sin[j + half] = s;
     }
     (
-        Tensor::from_vec(cos, head_dim, device).unwrap(),
-        Tensor::from_vec(sin, head_dim, device).unwrap(),
+        Tensor::from_vec(cos, head_dim, device).unwrap().to_dtype(dtype).unwrap(),
+        Tensor::from_vec(sin, head_dim, device).unwrap().to_dtype(dtype).unwrap(),
     )
 }
 
@@ -210,6 +218,9 @@ pub struct GemmaBackend {
     cfg: Config,
     head_dim: usize,
     device: Device,
+    /// Compute/weight dtype (f32 for random-weight Stage 1, f16 for the real
+    /// model so 27B fits in 128 GB).
+    dtype: DType,
     embed: Tensor,       // [vocab, hidden]
     layers: Vec<Layer>,
     final_norm: Tensor,  // [hidden]
@@ -250,6 +261,7 @@ impl GemmaBackend {
             cfg,
             head_dim,
             device,
+            dtype: embed.dtype(),
             embed,
             layers,
             final_norm,
@@ -328,7 +340,10 @@ impl Backend for GemmaBackend {
             .affine(self.embed_scale as f64, 0.0)
             .unwrap();
         if let Some(delta) = self.pending_steer.take() {
-            let dt = Tensor::from_vec(delta, (1, self.cfg.hidden), &self.device).unwrap();
+            let dt = Tensor::from_vec(delta, (1, self.cfg.hidden), &self.device)
+                .unwrap()
+                .to_dtype(self.dtype)
+                .unwrap();
             e = e.add(&dt).unwrap();
         }
         // RoPE tables for this position: one per base (global vs local layers).
@@ -338,6 +353,7 @@ impl Backend for GemmaBackend {
             pos,
             self.head_dim,
             &self.device,
+            self.dtype,
         );
         let (lc, ls) = rope_cos_sin(
             self.cfg.rope_local_base_freq,
@@ -345,6 +361,7 @@ impl Backend for GemmaBackend {
             pos,
             self.head_dim,
             &self.device,
+            self.dtype,
         );
         self.rope_global = Some(RopeCache { cos: gc, sin: gs });
         self.rope_local = Some(RopeCache { cos: lc, sin: ls });
@@ -353,7 +370,10 @@ impl Backend for GemmaBackend {
 
     fn steer(&mut self, delta: &[f32]) {
         if self.residual.is_some() {
-            let dt = Tensor::from_vec(delta.to_vec(), (1, self.cfg.hidden), &self.device).unwrap();
+            let dt = Tensor::from_vec(delta.to_vec(), (1, self.cfg.hidden), &self.device)
+                .unwrap()
+                .to_dtype(self.dtype)
+                .unwrap();
             let r = self.residual.take().unwrap();
             self.residual = Some(r.add(&dt).unwrap());
         } else {
@@ -497,6 +517,8 @@ impl Backend for GemmaBackend {
             .unwrap()
             .squeeze(0)
             .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
             .to_vec1::<f32>()
             .unwrap()
     }
@@ -506,6 +528,7 @@ impl Backend for GemmaBackend {
             cfg: self.cfg,
             head_dim: self.head_dim,
             device: self.device.clone(),
+            dtype: self.dtype,
             embed: self.embed.clone(),
             layers: self.layers.iter().map(clone_layer).collect(),
             final_norm: self.final_norm.clone(),
@@ -607,31 +630,64 @@ mod load {
         }
     }
 
-    /// Convert a safetensors view to an f32 candle tensor on `device`.
-    fn view_to_f32(view: &TensorView<'_>, device: &Device) -> Result<Tensor, LoadError> {
+    /// Convert a safetensors view to a candle tensor of `target` dtype on `device`.
+    fn view_to_tensor(
+        view: &TensorView<'_>,
+        target: candle_core::DType,
+        device: &Device,
+    ) -> Result<Tensor, LoadError> {
         let shape = view.shape().to_vec();
         let data = view.data();
-        let out: Vec<f32> = match view.dtype() {
-            Dtype::F32 => data
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect(),
-            Dtype::F16 => data
-                .chunks_exact(2)
-                .map(|b| f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
-                .collect(),
-            Dtype::BF16 => data
-                .chunks_exact(2)
-                .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
-                .collect(),
-            other => return Err(LoadError::UnsupportedDtype(format!("{other:?}"))),
-        };
-        Tensor::from_vec(out, shape, device).map_err(LoadError::Candle)
+        match target {
+            candle_core::DType::F32 => {
+                let out: Vec<f32> = match view.dtype() {
+                    Dtype::F32 => data
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .collect(),
+                    Dtype::F16 => data
+                        .chunks_exact(2)
+                        .map(|b| f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+                        .collect(),
+                    Dtype::BF16 => data
+                        .chunks_exact(2)
+                        .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+                        .collect(),
+                    other => return Err(LoadError::UnsupportedDtype(format!("{other:?}"))),
+                };
+                Tensor::from_vec(out, shape, device).map_err(LoadError::Candle)
+            }
+            candle_core::DType::F16 => {
+                let out: Vec<f16> = match view.dtype() {
+                    Dtype::F32 => data
+                        .chunks_exact(4)
+                        .map(|b| f16::from_f32(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+                        .collect(),
+                    Dtype::F16 => data
+                        .chunks_exact(2)
+                        .map(|b| f16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+                        .collect(),
+                    Dtype::BF16 => data
+                        .chunks_exact(2)
+                        .map(|b| {
+                            f16::from_f32(bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+                        })
+                        .collect(),
+                    other => return Err(LoadError::UnsupportedDtype(format!("{other:?}"))),
+                };
+                Tensor::from_vec(out, shape, device).map_err(LoadError::Candle)
+            }
+            other => Err(LoadError::UnsupportedDtype(format!("target {other:?}"))),
+        }
     }
 
     /// Read every `*.safetensors` shard in `dir`, keeping only the
-    /// `language_model.*` (text) tensors, converted to f32 on `device`.
-    fn read_shards(dir: &Path, device: &Device) -> Result<HashMap<String, Tensor>, LoadError> {
+    /// `language_model.*` (text) tensors, converted to `dtype` on `device`.
+    fn read_shards(
+        dir: &Path,
+        device: &Device,
+        dtype: candle_core::DType,
+    ) -> Result<HashMap<String, Tensor>, LoadError> {
         let mut map = HashMap::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
@@ -645,7 +701,7 @@ mod load {
                 if !name.starts_with("language_model.") {
                     continue; // skip vision tower / multimodal projector
                 }
-                let t = view_to_f32(&view, device)?;
+                let t = view_to_tensor(&view, dtype, device)?;
                 map.insert(name, t);
             }
         }
@@ -718,12 +774,15 @@ mod load {
         /// given device, transposing projections and tying embeddings.
         ///
         /// `cfg` must match the checkpoint exactly (see [`Config::gemma3_27b`]).
+        /// `dtype` is the compute dtype: `F32` for tests, `F16` for the 27B
+        /// model (to fit in 128 GB of unified memory).
         pub fn from_safetensors_on(
             dir: &Path,
             cfg: Config,
             device: Device,
+            dtype: candle_core::DType,
         ) -> Result<GemmaBackend, LoadError> {
-            let m = read_shards(dir, &device)?;
+            let m = read_shards(dir, &device, dtype)?;
 
             let embed = get_shaped(
                 &m,
@@ -743,9 +802,14 @@ mod load {
             Ok(GemmaBackend::build(cfg, device, embed, layers, final_norm))
         }
 
-        /// CPU convenience wrapper around [`GemmaBackend::from_safetensors_on`].
+        /// CPU, f32 convenience wrapper around [`GemmaBackend::from_safetensors_on`].
         pub fn from_safetensors(dir: &Path, cfg: Config) -> Result<GemmaBackend, LoadError> {
-            Self::from_safetensors_on(dir, cfg, Device::Cpu)
+            Self::from_safetensors_on(dir, cfg, Device::Cpu, candle_core::DType::F32)
+        }
+
+        /// CPU, f16 convenience wrapper around [`GemmaBackend::from_safetensors_on`].
+        pub fn from_safetensors_f16(dir: &Path, cfg: Config) -> Result<GemmaBackend, LoadError> {
+            Self::from_safetensors_on(dir, cfg, Device::Cpu, candle_core::DType::F16)
         }
     }
 }

@@ -435,3 +435,42 @@ fn loader_bf16_matches_f32_within_tolerance() {
     let _ = std::fs::remove_dir_all(&dir_f32);
     let _ = std::fs::remove_dir_all(&dir_bf16);
 }
+
+#[test]
+fn loader_f16_matches_f32_within_tolerance() {
+    // The real 27B model runs in f16 to fit in memory. Load the same weights in
+    // f32 and f16 and confirm the f16 forward (gelu/softmax/rope/norm/matmul
+    // all in f16) agrees with the proven f32 path to f16 precision.
+    let c = cfg();
+    let model = build_model(c);
+
+    let dir_f32 = tmp_dir();
+    write_checkpoint(&model, &dir_f32.join("model.safetensors"), false);
+    let mut f32 = GemmaBackend::from_safetensors(&dir_f32, c).unwrap();
+
+    let dir_f16 = tmp_dir();
+    write_checkpoint(&model, &dir_f16.join("model.safetensors"), false);
+    let mut f16 = GemmaBackend::from_safetensors_f16(&dir_f16, c).unwrap();
+
+    let prompt = [1u32, 2u32];
+    for b in [&mut f32, &mut f16] {
+        b.begin_token(prompt[0], 0);
+        for l in 0..c.n_layers {
+            b.run_layer(l);
+        }
+        b.begin_token(prompt[1], 1);
+        for l in 0..c.n_layers {
+            b.run_layer(l);
+        }
+    }
+    let got_f32 = f32.logits_chunk(0);
+    let got_f16 = f16.logits_chunk(0);
+
+    for (i, (a, b)) in got_f32.iter().zip(&got_f16).enumerate() {
+        let rel = (a - b).abs() / (a.abs() + 1e-3);
+        assert!(rel < 0.05, "logit {i}: f32 {a} vs f16 {b} (rel {rel})");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_f32);
+    let _ = std::fs::remove_dir_all(&dir_f16);
+}
