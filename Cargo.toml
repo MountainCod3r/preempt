@@ -14,6 +14,10 @@ candle-core = { version = "0.11.1", optional = true }
 # The trained fork/inject classifier, served behind the `Gate` trait.
 ort = { version = "2.0.0-rc.9", optional = true }
 tokenizers = { version = "0.20", optional = true }
+# Loading real Gemma 3 weights from safetensors shards.
+safetensors = { version = "0.8", optional = true }
+serde_json = { version = "1", optional = true }
+half = { version = "2", optional = true }
 
 [features]
 default = []
@@ -24,6 +28,10 @@ cuda = ["candle", "candle-core/cuda"]
 # ONNX Runtime gate: `OrtGate` loads the trained classifier (fork.onnx +
 # tokenizer.json) behind the `Gate` trait.
 ort = ["dep:ort", "dep:tokenizers"]
+# Gemma 3 weight loading: `GemmaBackend::from_safetensors` reads the model's
+# safetensors shards, maps/transposes them onto the decoder, and ties the
+# embeddings. Implies `candle`.
+gemma-loader = ["candle", "dep:safetensors", "dep:serde_json", "dep:half"]
 
 [[example]]
 name = "measure_latency"

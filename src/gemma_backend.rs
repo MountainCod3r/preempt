@@ -1,11 +1,19 @@
-//! A Gemma-3-style decoder backend, running the model one layer at a time so the
+//! A Gemma-3 decoder backend, running the model one layer at a time so the
 //! runtime can preempt between layers.
 //!
-//! Stage 1 of the real-model integration: the architecture is faithful (causal
-//! decoder, grouped-query attention, RoPE, alternating sliding-window/full
-//! attention layers, GeGLU MLP, RMSNorm), but the weights are **random** — the
-//! goal is to prove the layer-by-layer decode and preemption correctness before
-//! loading real Gemma 3 27B weights (Stage 2).
+//! Two modes:
+//!
+//! * **Stage 1** — random weights (`[GemmaBackend::new]`), proving the
+//!   layer-by-layer decode and preemption correctness of the architecture.
+//! * **Stage 2** — real weights (`[GemmaBackend::from_safetensors]`, feature
+//!   `gemma-loader`), mapping the model's safetensors shards onto the decoder.
+//!
+//! The architecture is faithful to Gemma 3 (`google/gemma-3-27b-it` text
+//! config): causal decode, grouped-query attention with QK-norm, RoPE with
+//! separate global (1M) / local (10k) bases and linear scaling, alternating
+//! sliding-window/full attention (one global layer in six), a GeGLU MLP, the
+//! sandwich (pre + post) norm structure, and tied embeddings scaled by
+//! `sqrt(hidden)` on input.
 
 use std::time::{Duration, Instant};
 
@@ -29,8 +37,12 @@ pub struct Config {
     pub intermediate: usize,
     /// Sliding window for "local" attention layers (in tokens).
     pub sliding_window: usize,
-    /// RoPE base.
+    /// RoPE base for *global* (full-attention) layers.
     pub rope_theta: f32,
+    /// RoPE base for *local* (sliding-window) layers.
+    pub rope_local_base_freq: f32,
+    /// Linear RoPE scaling factor (`inv_freq /= factor`).
+    pub rope_scaling_factor: f32,
     pub max_len: usize,
     pub eps: f32,
     /// Every `global_every`-th layer uses full attention; the rest are local.
@@ -57,6 +69,8 @@ impl Config {
             intermediate: 1024,
             sliding_window: 64,
             rope_theta: 10_000.0,
+            rope_local_base_freq: 10_000.0,
+            rope_scaling_factor: 1.0,
             max_len: 2048,
             eps: 1e-6,
             global_every: 6,
@@ -86,6 +100,8 @@ impl Config {
             intermediate: 21_504,
             sliding_window: 1024,
             rope_theta: 1_000_000.0,
+            rope_local_base_freq: 10_000.0,
+            rope_scaling_factor: 8.0,
             max_len: 131_072,
             eps: 1e-6,
             global_every: 6,
@@ -100,15 +116,25 @@ impl Config {
 }
 
 struct Layer {
-    w_q: Tensor, // [hidden, n_heads*head_dim]
-    w_k: Tensor, // [hidden, n_kv_heads*head_dim]
-    w_v: Tensor, // [hidden, n_kv_heads*head_dim]
-    w_o: Tensor, // [n_heads*head_dim, hidden]
+    w_q: Tensor,   // [hidden, n_heads*head_dim]
+    w_k: Tensor,   // [hidden, n_kv_heads*head_dim]
+    w_v: Tensor,   // [hidden, n_kv_heads*head_dim]
+    w_o: Tensor,   // [n_heads*head_dim, hidden]
+    q_norm: Tensor, // [head_dim]
+    k_norm: Tensor, // [head_dim]
     w_gate: Tensor, // [hidden, intermediate]
-    w_up: Tensor, // [hidden, intermediate]
+    w_up: Tensor,   // [hidden, intermediate]
     w_down: Tensor, // [intermediate, hidden]
-    norm1: Tensor, // [hidden]
-    norm2: Tensor, // [hidden]
+    input_norm: Tensor,       // [hidden]
+    post_attn_norm: Tensor,   // [hidden]
+    pre_ffn_norm: Tensor,     // [hidden]
+    post_ffn_norm: Tensor,    // [hidden]
+}
+
+/// Cached cos/sin tables for one RoPE base at the current position.
+struct RopeCache {
+    cos: Tensor, // [head_dim] (first half == second half, per Gemma 3)
+    sin: Tensor, // [head_dim]
 }
 
 fn rand(shape: (usize, usize), device: &Device) -> Tensor {
@@ -119,11 +145,14 @@ fn rand1(shape: (usize,), device: &Device) -> Tensor {
     Tensor::rand(-0.02f32, 0.02f32, shape, device).unwrap()
 }
 
+/// RMSNorm over the *last* dimension (works for both `[1, hidden]` and
+/// `[1, heads, 1, head_dim]`).
 fn rms_norm(x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor> {
     let x = x.to_dtype(DType::F32)?;
-    let n = x.dim(1)? as f64;
-    let mean_sq = x.sqr()?.sum(1)?.affine(1.0 / n, 0.0)?;
-    let rms = mean_sq.affine(1.0, eps as f64)?.sqrt()?.unsqueeze(1)?;
+    let dim = x.rank() - 1;
+    let n = x.dim(dim)? as f64;
+    let mean_sq = x.sqr()?.sum_keepdim(dim)?.affine(1.0 / n, 0.0)?;
+    let rms = mean_sq.affine(1.0, eps as f64)?.sqrt()?;
     x.broadcast_div(&rms)?.broadcast_mul(w)
 }
 
@@ -133,7 +162,7 @@ fn softmax(x: &Tensor, dim: usize) -> Result<Tensor> {
     e.broadcast_div(&s)
 }
 
-/// GELU (tanh approximation; exact enough for random-weight correctness).
+/// GELU (tanh approximation) — `gelu_pytorch_tanh`, exactly what Gemma 3 uses.
 fn gelu(x: &Tensor) -> Result<Tensor> {
     let c = (2.0f32 / std::f32::consts::PI).sqrt();
     let x3 = x.mul(x)?.mul(x)?;
@@ -143,50 +172,67 @@ fn gelu(x: &Tensor) -> Result<Tensor> {
     x.mul(&one_plus)?.affine(0.5, 0.0)
 }
 
+/// Gemma 3 RoPE: `inv_freq[j] = 1/(base^(2j/head_dim)) / scaling`, then the
+/// cos/sin of `pos * inv_freq`, duplicated to full `head_dim` length.
+fn rope_cos_sin(base: f32, scaling: f32, pos: usize, head_dim: usize, device: &Device) -> (Tensor, Tensor) {
+    let half = head_dim / 2;
+    let mut cos = vec![0.0f32; head_dim];
+    let mut sin = vec![0.0f32; head_dim];
+    for j in 0..half {
+        let inv_freq = 1.0 / base.powf(2.0 * j as f32 / head_dim as f32) / scaling;
+        let angle = pos as f32 * inv_freq;
+        let c = angle.cos();
+        let s = angle.sin();
+        cos[j] = c;
+        cos[j + half] = c;
+        sin[j] = s;
+        sin[j + half] = s;
+    }
+    (
+        Tensor::from_vec(cos, head_dim, device).unwrap(),
+        Tensor::from_vec(sin, head_dim, device).unwrap(),
+    )
+}
+
+/// Apply RoPE to a `[1, heads, 1, head_dim]` tensor (standard half rotation).
+fn rope_apply(x: &Tensor, cos: &Tensor, sin: &Tensor, head_dim: usize) -> Result<Tensor> {
+    let half = head_dim / 2;
+    let x1 = x.narrow(3, 0, half)?;
+    let x2 = x.narrow(3, half, half)?;
+    let c = cos.narrow(0, 0, half)?.reshape((1, 1, 1, half))?;
+    let s = sin.narrow(0, 0, half)?.reshape((1, 1, 1, half))?;
+    let o1 = x1.broadcast_mul(&c)?.sub(&x2.broadcast_mul(&s)?)?;
+    let o2 = x2.broadcast_mul(&c)?.add(&x1.broadcast_mul(&s)?)?;
+    Tensor::cat(&[o1, o2], 3)
+}
+
 pub struct GemmaBackend {
     cfg: Config,
     head_dim: usize,
     device: Device,
-    embed: Tensor, // [vocab, hidden]
+    embed: Tensor,       // [vocab, hidden]
     layers: Vec<Layer>,
-    final_norm: Tensor, // [hidden]
-    lm_chunks: Vec<Tensor>, // contiguous [hidden, chunk] slices of lm_head
+    final_norm: Tensor,  // [hidden]
+    /// Contiguous `[hidden, chunk]` slices of the tied `lm_head` (= `embed^T`).
+    lm_chunks: Vec<Tensor>,
+    embed_scale: f32,    // sqrt(hidden)
     residual: Option<Tensor>, // [1, hidden]
     k_cache: Vec<Option<Tensor>>, // per layer: [1, n_kv_heads, seq, head_dim]
     v_cache: Vec<Option<Tensor>>,
-    rope_cos: Option<Tensor>, // [1, 1, 1, head_dim/2] for the current position
-    rope_sin: Option<Tensor>,
+    rope_global: Option<RopeCache>,
+    rope_local: Option<RopeCache>,
     pending_steer: Option<Vec<f32>>,
     layer_times: Vec<Duration>,
 }
 
 impl GemmaBackend {
-    pub fn new_on(cfg: Config, device: Device) -> Self {
+    fn build(cfg: Config, device: Device, embed: Tensor, layers: Vec<Layer>, final_norm: Tensor) -> Self {
         let head_dim = cfg.head_dim();
         assert_eq!(cfg.n_heads % cfg.n_kv_heads, 0, "n_heads must divide n_kv_heads");
 
-        let embed = rand((cfg.vocab, cfg.hidden), &device);
-        let mut layers = Vec::with_capacity(cfg.n_layers);
-        let mut k_cache = Vec::with_capacity(cfg.n_layers);
-        let mut v_cache = Vec::with_capacity(cfg.n_layers);
-        for _ in 0..cfg.n_layers {
-            layers.push(Layer {
-                w_q: rand((cfg.hidden, cfg.n_heads * head_dim), &device),
-                w_k: rand((cfg.hidden, cfg.n_kv_heads * head_dim), &device),
-                w_v: rand((cfg.hidden, cfg.n_kv_heads * head_dim), &device),
-                w_o: rand((cfg.n_heads * head_dim, cfg.hidden), &device),
-                w_gate: rand((cfg.hidden, cfg.intermediate), &device),
-                w_up: rand((cfg.hidden, cfg.intermediate), &device),
-                w_down: rand((cfg.intermediate, cfg.hidden), &device),
-                norm1: rand1((cfg.hidden,), &device),
-                norm2: rand1((cfg.hidden,), &device),
-            });
-            k_cache.push(None);
-            v_cache.push(None);
-        }
-
-        // Slice the lm_head into contiguous chunks (tiled-lm_head preemption).
-        let lm_head = rand((cfg.hidden, cfg.vocab), &device);
+        // Tied embeddings: `lm_head = embed^T`, sliced into contiguous chunks so
+        // `logits_chunk` always multiplies against a dense matrix.
+        let lm_head = embed.transpose(0, 1).unwrap().contiguous().unwrap();
         let chunk_size = if cfg.logits_chunk_size == 0 || cfg.logits_chunk_size >= cfg.vocab {
             cfg.vocab
         } else {
@@ -199,7 +245,6 @@ impl GemmaBackend {
             let end = (start + chunk_size).min(cfg.vocab);
             lm_chunks.push(lm_head.narrow(1, start, end - start).unwrap().contiguous().unwrap());
         }
-        let final_norm = rand1((cfg.hidden,), &device);
 
         GemmaBackend {
             cfg,
@@ -209,14 +254,41 @@ impl GemmaBackend {
             layers,
             final_norm,
             lm_chunks,
+            embed_scale: (cfg.hidden as f32).sqrt(),
             residual: None,
-            k_cache,
-            v_cache,
-            rope_cos: None,
-            rope_sin: None,
+            k_cache: vec![None; cfg.n_layers],
+            v_cache: vec![None; cfg.n_layers],
+            rope_global: None,
+            rope_local: None,
             pending_steer: None,
             layer_times: Vec::new(),
         }
+    }
+
+    /// Build a backend with random weights on the given device (CPU or CUDA).
+    pub fn new_on(cfg: Config, device: Device) -> Self {
+        let head_dim = cfg.head_dim();
+        let embed = rand((cfg.vocab, cfg.hidden), &device);
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for _ in 0..cfg.n_layers {
+            layers.push(Layer {
+                w_q: rand((cfg.hidden, cfg.n_heads * head_dim), &device),
+                w_k: rand((cfg.hidden, cfg.n_kv_heads * head_dim), &device),
+                w_v: rand((cfg.hidden, cfg.n_kv_heads * head_dim), &device),
+                w_o: rand((cfg.n_heads * head_dim, cfg.hidden), &device),
+                q_norm: rand1((head_dim,), &device),
+                k_norm: rand1((head_dim,), &device),
+                w_gate: rand((cfg.hidden, cfg.intermediate), &device),
+                w_up: rand((cfg.hidden, cfg.intermediate), &device),
+                w_down: rand((cfg.intermediate, cfg.hidden), &device),
+                input_norm: rand1((cfg.hidden,), &device),
+                post_attn_norm: rand1((cfg.hidden,), &device),
+                pre_ffn_norm: rand1((cfg.hidden,), &device),
+                post_ffn_norm: rand1((cfg.hidden,), &device),
+            });
+        }
+        let final_norm = rand1((cfg.hidden,), &device);
+        Self::build(cfg, device, embed, layers, final_norm)
     }
 
     pub fn new(cfg: Config) -> Self {
@@ -232,18 +304,9 @@ impl GemmaBackend {
         &self.layer_times
     }
 
-    /// Apply RoPE to a `[1, heads, 1, head_dim]` tensor using the cached cos/sin.
-    fn apply_rope(&self, x: &Tensor, heads: usize) -> Result<Tensor> {
-        let half = self.head_dim / 2;
-        let cos = self.rope_cos.as_ref().unwrap();
-        let sin = self.rope_sin.as_ref().unwrap();
-        let x2 = x.reshape((1, heads, 1, half, 2))?;
-        let even = x2.narrow(4, 0, 1)?.squeeze(4)?;
-        let odd = x2.narrow(4, 1, 1)?.squeeze(4)?;
-        let even_rot = even.broadcast_mul(cos)?.sub(&odd.broadcast_mul(sin)?)?;
-        let odd_rot = even.broadcast_mul(sin)?.add(&odd.broadcast_mul(cos)?)?;
-        Tensor::stack(&[even_rot.unsqueeze(4)?, odd_rot.unsqueeze(4)?], 4)?
-            .reshape((1, heads, 1, self.head_dim))
+    /// Whether layer `layer` uses full (global) attention.
+    fn is_global(&self, layer: usize) -> bool {
+        (layer % self.cfg.global_every) == (self.cfg.global_every - 1)
     }
 }
 
@@ -257,23 +320,34 @@ impl Backend for GemmaBackend {
     }
 
     fn begin_token(&mut self, token: u32, pos: usize) {
-        let mut e = self.embed.narrow(0, token as usize, 1).unwrap(); // [1, hidden]
+        // Scaled embedding (Gemma 3 multiplies the input embedding by sqrt(hidden)).
+        let mut e = self
+            .embed
+            .narrow(0, token as usize, 1)
+            .unwrap()
+            .affine(self.embed_scale as f64, 0.0)
+            .unwrap();
         if let Some(delta) = self.pending_steer.take() {
             let dt = Tensor::from_vec(delta, (1, self.cfg.hidden), &self.device).unwrap();
             e = e.add(&dt).unwrap();
         }
-        // Precompute RoPE cos/sin for this position.
-        let half = self.head_dim / 2;
-        let mut cos = Vec::with_capacity(half);
-        let mut sin = Vec::with_capacity(half);
-        for i in 0..half {
-            let freq = 1.0 / self.cfg.rope_theta.powf((2 * i) as f32 / self.head_dim as f32);
-            let angle = pos as f32 * freq;
-            cos.push(angle.cos());
-            sin.push(angle.sin());
-        }
-        self.rope_cos = Some(Tensor::from_vec(cos, (1, 1, 1, half), &self.device).unwrap());
-        self.rope_sin = Some(Tensor::from_vec(sin, (1, 1, 1, half), &self.device).unwrap());
+        // RoPE tables for this position: one per base (global vs local layers).
+        let (gc, gs) = rope_cos_sin(
+            self.cfg.rope_theta,
+            self.cfg.rope_scaling_factor,
+            pos,
+            self.head_dim,
+            &self.device,
+        );
+        let (lc, ls) = rope_cos_sin(
+            self.cfg.rope_local_base_freq,
+            self.cfg.rope_scaling_factor,
+            pos,
+            self.head_dim,
+            &self.device,
+        );
+        self.rope_global = Some(RopeCache { cos: gc, sin: gs });
+        self.rope_local = Some(RopeCache { cos: lc, sin: ls });
         self.residual = Some(e);
     }
 
@@ -293,11 +367,13 @@ impl Backend for GemmaBackend {
         let n_kv_heads = self.cfg.n_kv_heads;
         let head_dim = self.head_dim;
         let group = n_heads / n_kv_heads;
+        let eps = self.cfg.eps;
 
-        let h = self.residual.as_ref().unwrap();
+        let h0 = self.residual.as_ref().unwrap();
 
-        // --- attention ---
-        let x = rms_norm(h, &self.layers[layer].norm1, self.cfg.eps).unwrap();
+        // ---- attention (sandwich norm: input_norm → attn → post_attn_norm → +residual) ----
+        let residual = h0.clone();
+        let x = rms_norm(h0, &self.layers[layer].input_norm, eps).unwrap();
         let q = x
             .matmul(&self.layers[layer].w_q)
             .unwrap()
@@ -314,9 +390,18 @@ impl Backend for GemmaBackend {
             .reshape((1, n_kv_heads, 1, head_dim))
             .unwrap();
 
-        // RoPE on q and k.
-        let q = self.apply_rope(&q, n_heads).unwrap();
-        let k = self.apply_rope(&k, n_kv_heads).unwrap();
+        // QK-norm over head_dim.
+        let q = rms_norm(&q, &self.layers[layer].q_norm, eps).unwrap();
+        let k = rms_norm(&k, &self.layers[layer].k_norm, eps).unwrap();
+
+        // RoPE with the layer's base (global vs local).
+        let rope = if self.is_global(layer) {
+            self.rope_global.as_ref().unwrap()
+        } else {
+            self.rope_local.as_ref().unwrap()
+        };
+        let q = rope_apply(&q, &rope.cos, &rope.sin, head_dim).unwrap();
+        let k = rope_apply(&k, &rope.cos, &rope.sin, head_dim).unwrap();
 
         // Append k/v to the growing cache.
         let (k_cache, v_cache) = {
@@ -331,9 +416,9 @@ impl Backend for GemmaBackend {
             (kc, vc)
         };
 
-        // Sliding window: local layers attend only to the last `sliding_window` positions.
+        // Sliding window: local layers attend only to the recent window.
         let seq = k_cache.dim(2).unwrap();
-        let is_global = (layer % self.cfg.global_every) == (self.cfg.global_every - 1);
+        let is_global = self.is_global(layer);
         let (k_eff, v_eff) = if is_global {
             (k_cache.clone(), v_cache.clone())
         } else {
@@ -345,10 +430,7 @@ impl Backend for GemmaBackend {
         };
         let eff_seq = k_eff.dim(2).unwrap();
 
-        // GQA: expand each KV head across its `group` query heads (head `h`
-        // attends to KV head `h / group`). `repeat` takes *repeat counts*, so we
-        // insert a size-1 axis at dim 2 and repeat it `group` times, then fold
-        // the result so `n_heads == n_kv_heads * group`.
+        // GQA: expand each KV head across its `group` query heads.
         let k_rep = k_eff
             .unsqueeze(2)
             .unwrap()
@@ -367,24 +449,37 @@ impl Backend for GemmaBackend {
         let scale = 1.0 / (self.cfg.query_pre_attn_scalar as f64).sqrt();
         let att = q.matmul(&k_rep.transpose(2, 3).unwrap()).unwrap();
         let att = softmax(&att.affine(scale, 0.0).unwrap(), 3).unwrap();
-        let out = att
+        let attn_out = att
             .matmul(&v_rep)
             .unwrap()
             .reshape((1, n_heads * head_dim))
+            .unwrap()
+            .matmul(&self.layers[layer].w_o)
             .unwrap();
-        let out = out.matmul(&self.layers[layer].w_o).unwrap();
-        let h = h.add(&out).unwrap();
+        let attn_out = rms_norm(&attn_out, &self.layers[layer].post_attn_norm, eps).unwrap();
+        let h1 = residual.add(&attn_out).unwrap();
 
-        // --- GeGLU MLP ---
-        let x = rms_norm(&h, &self.layers[layer].norm2, self.cfg.eps).unwrap();
+        // ---- MLP (sandwich norm: pre_ffn_norm → mlp → post_ffn_norm → +residual) ----
+        let residual = h1.clone();
+        let x = rms_norm(&h1, &self.layers[layer].pre_ffn_norm, eps).unwrap();
         let gate = x.matmul(&self.layers[layer].w_gate).unwrap();
         let up = x.matmul(&self.layers[layer].w_up).unwrap();
-        let mlp = gelu(&gate).unwrap().mul(&up).unwrap().matmul(&self.layers[layer].w_down).unwrap();
-        let h = h.add(&mlp).unwrap();
+        let mlp = gelu(&gate)
+            .unwrap()
+            .mul(&up)
+            .unwrap()
+            .matmul(&self.layers[layer].w_down)
+            .unwrap();
+        let mlp = rms_norm(&mlp, &self.layers[layer].post_ffn_norm, eps).unwrap();
+        let h2 = residual.add(&mlp).unwrap();
 
-        self.residual = Some(h);
+        self.residual = Some(h2);
         self.k_cache[layer] = Some(k_cache);
         self.v_cache[layer] = Some(v_cache);
+        // On CUDA the kernels launch asynchronously; synchronize so the recorded
+        // layer time reflects actual execution (and a preempted layer is truly
+        // quiescent). A no-op on CPU.
+        self.device.synchronize().unwrap();
         self.layer_times.push(t0.elapsed());
         layer + 1 == self.cfg.n_layers
     }
@@ -395,6 +490,8 @@ impl Backend for GemmaBackend {
 
     fn logits_chunk(&self, i: usize) -> Vec<f32> {
         let h = self.residual.as_ref().unwrap();
+        // The final norm is recomputed per chunk; it is O(hidden) and negligible
+        // next to the O(hidden * chunk) matmul this splits.
         let x = rms_norm(h, &self.final_norm, self.cfg.eps).unwrap();
         x.matmul(&self.lm_chunks[i])
             .unwrap()
@@ -413,11 +510,12 @@ impl Backend for GemmaBackend {
             layers: self.layers.iter().map(clone_layer).collect(),
             final_norm: self.final_norm.clone(),
             lm_chunks: self.lm_chunks.clone(),
+            embed_scale: self.embed_scale,
             residual: self.residual.clone(),
             k_cache: self.k_cache.clone(),
             v_cache: self.v_cache.clone(),
-            rope_cos: self.rope_cos.clone(),
-            rope_sin: self.rope_sin.clone(),
+            rope_global: self.rope_global.as_ref().map(clone_rope),
+            rope_local: self.rope_local.as_ref().map(clone_rope),
             pending_steer: self.pending_steer.clone(),
             layer_times: Vec::new(),
         }
@@ -430,10 +528,227 @@ fn clone_layer(l: &Layer) -> Layer {
         w_k: l.w_k.clone(),
         w_v: l.w_v.clone(),
         w_o: l.w_o.clone(),
+        q_norm: l.q_norm.clone(),
+        k_norm: l.k_norm.clone(),
         w_gate: l.w_gate.clone(),
         w_up: l.w_up.clone(),
         w_down: l.w_down.clone(),
-        norm1: l.norm1.clone(),
-        norm2: l.norm2.clone(),
+        input_norm: l.input_norm.clone(),
+        post_attn_norm: l.post_attn_norm.clone(),
+        pre_ffn_norm: l.pre_ffn_norm.clone(),
+        post_ffn_norm: l.post_ffn_norm.clone(),
     }
 }
+
+fn clone_rope(r: &RopeCache) -> RopeCache {
+    RopeCache {
+        cos: r.cos.clone(),
+        sin: r.sin.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Weight loading (feature `gemma-loader`)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "gemma-loader")]
+mod load {
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    use candle_core::{Device, Tensor};
+    use half::{bf16, f16};
+    use safetensors::tensor::TensorView;
+    use safetensors::{Dtype, SafeTensors};
+
+    use super::{Config, GemmaBackend, Layer};
+
+    /// Errors from loading Gemma 3 weights.
+    #[derive(Debug)]
+    pub enum LoadError {
+        Io(std::io::Error),
+        Safetensors(safetensors::SafeTensorError),
+        Candle(candle_core::Error),
+        Missing(String),
+        UnsupportedDtype(String),
+        Shape { name: String, expected: Vec<usize>, got: Vec<usize> },
+    }
+
+    impl std::fmt::Display for LoadError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                LoadError::Io(e) => write!(f, "io: {e}"),
+                LoadError::Safetensors(e) => write!(f, "safetensors: {e}"),
+                LoadError::Candle(e) => write!(f, "candle: {e}"),
+                LoadError::Missing(n) => write!(f, "missing tensor: {n}"),
+                LoadError::UnsupportedDtype(d) => write!(f, "unsupported dtype: {d}"),
+                LoadError::Shape { name, expected, got } => {
+                    write!(f, "shape mismatch for {name}: expected {expected:?}, got {got:?}")
+                }
+            }
+        }
+    }
+
+    impl std::error::Error for LoadError {}
+
+    impl From<std::io::Error> for LoadError {
+        fn from(e: std::io::Error) -> Self {
+            LoadError::Io(e)
+        }
+    }
+    impl From<safetensors::SafeTensorError> for LoadError {
+        fn from(e: safetensors::SafeTensorError) -> Self {
+            LoadError::Safetensors(e)
+        }
+    }
+    impl From<candle_core::Error> for LoadError {
+        fn from(e: candle_core::Error) -> Self {
+            LoadError::Candle(e)
+        }
+    }
+
+    /// Convert a safetensors view to an f32 candle tensor on `device`.
+    fn view_to_f32(view: &TensorView<'_>, device: &Device) -> Result<Tensor, LoadError> {
+        let shape = view.shape().to_vec();
+        let data = view.data();
+        let out: Vec<f32> = match view.dtype() {
+            Dtype::F32 => data
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect(),
+            Dtype::F16 => data
+                .chunks_exact(2)
+                .map(|b| f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+                .collect(),
+            Dtype::BF16 => data
+                .chunks_exact(2)
+                .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+                .collect(),
+            other => return Err(LoadError::UnsupportedDtype(format!("{other:?}"))),
+        };
+        Tensor::from_vec(out, shape, device).map_err(LoadError::Candle)
+    }
+
+    /// Read every `*.safetensors` shard in `dir`, keeping only the
+    /// `language_model.*` (text) tensors, converted to f32 on `device`.
+    fn read_shards(dir: &Path, device: &Device) -> Result<HashMap<String, Tensor>, LoadError> {
+        let mut map = HashMap::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("safetensors") {
+                continue;
+            }
+            let bytes = std::fs::read(&path)?;
+            let st = SafeTensors::deserialize(&bytes)?;
+            for (name, view) in st.tensors() {
+                if !name.starts_with("language_model.") {
+                    continue; // skip vision tower / multimodal projector
+                }
+                let t = view_to_f32(&view, device)?;
+                map.insert(name, t);
+            }
+        }
+        Ok(map)
+    }
+
+    fn get<'a>(m: &'a HashMap<String, Tensor>, name: &str) -> Result<&'a Tensor, LoadError> {
+        m.get(name).ok_or_else(|| LoadError::Missing(name.to_string()))
+    }
+
+    /// Fetch `name` and verify its shape is exactly `expected`.
+    fn get_shaped(
+        m: &HashMap<String, Tensor>,
+        name: &str,
+        expected: &[usize],
+    ) -> Result<Tensor, LoadError> {
+        let t = get(m, name)?.clone();
+        let got = t.dims().to_vec();
+        if got != expected {
+            return Err(LoadError::Shape {
+                name: name.to_string(),
+                expected: expected.to_vec(),
+                got,
+            });
+        }
+        Ok(t)
+    }
+
+    /// Fetch a linear projection weight and transpose it from HF's `[out, in]`
+    /// layout to the decoder's `[in, out]` layout.
+    fn get_proj(m: &HashMap<String, Tensor>, name: &str, expected: &[usize]) -> Result<Tensor, LoadError> {
+        let t = get_shaped(m, name, expected)?;
+        t.transpose(0, 1)
+            .map_err(LoadError::Candle)?
+            .contiguous()
+            .map_err(LoadError::Candle)
+    }
+
+    fn layer_prefix(i: usize) -> String {
+        format!("language_model.model.layers.{i}.")
+    }
+
+    fn load_layer(m: &HashMap<String, Tensor>, cfg: &Config, i: usize) -> Result<Layer, LoadError> {
+        let p = layer_prefix(i);
+        let hidden = cfg.hidden;
+        let inter = cfg.intermediate;
+        let hd = cfg.head_dim;
+        let qk = cfg.n_heads * hd;
+        let kv = cfg.n_kv_heads * hd;
+
+        Ok(Layer {
+            w_q: get_proj(m, &format!("{p}self_attn.q_proj.weight"), &[qk, hidden])?,
+            w_k: get_proj(m, &format!("{p}self_attn.k_proj.weight"), &[kv, hidden])?,
+            w_v: get_proj(m, &format!("{p}self_attn.v_proj.weight"), &[kv, hidden])?,
+            w_o: get_proj(m, &format!("{p}self_attn.o_proj.weight"), &[hidden, qk])?,
+            q_norm: get_shaped(m, &format!("{p}self_attn.q_norm.weight"), &[hd])?,
+            k_norm: get_shaped(m, &format!("{p}self_attn.k_norm.weight"), &[hd])?,
+            w_gate: get_proj(m, &format!("{p}mlp.gate_proj.weight"), &[inter, hidden])?,
+            w_up: get_proj(m, &format!("{p}mlp.up_proj.weight"), &[inter, hidden])?,
+            w_down: get_proj(m, &format!("{p}mlp.down_proj.weight"), &[hidden, inter])?,
+            input_norm: get_shaped(m, &format!("{p}input_layernorm.weight"), &[hidden])?,
+            post_attn_norm: get_shaped(m, &format!("{p}post_attention_layernorm.weight"), &[hidden])?,
+            pre_ffn_norm: get_shaped(m, &format!("{p}pre_feedforward_layernorm.weight"), &[hidden])?,
+            post_ffn_norm: get_shaped(m, &format!("{p}post_feedforward_layernorm.weight"), &[hidden])?,
+        })
+    }
+
+    impl GemmaBackend {
+        /// Load a Gemma 3 model from a directory of safetensors shards onto the
+        /// given device, transposing projections and tying embeddings.
+        ///
+        /// `cfg` must match the checkpoint exactly (see [`Config::gemma3_27b`]).
+        pub fn from_safetensors_on(
+            dir: &Path,
+            cfg: Config,
+            device: Device,
+        ) -> Result<GemmaBackend, LoadError> {
+            let m = read_shards(dir, &device)?;
+
+            let embed = get_shaped(
+                &m,
+                "language_model.model.embed_tokens.weight",
+                &[cfg.vocab, cfg.hidden],
+            )?;
+            let final_norm = get_shaped(
+                &m,
+                "language_model.model.norm.weight",
+                &[cfg.hidden],
+            )?;
+            let mut layers = Vec::with_capacity(cfg.n_layers);
+            for i in 0..cfg.n_layers {
+                layers.push(load_layer(&m, &cfg, i)?);
+            }
+
+            Ok(GemmaBackend::build(cfg, device, embed, layers, final_norm))
+        }
+
+        /// CPU convenience wrapper around [`GemmaBackend::from_safetensors_on`].
+        pub fn from_safetensors(dir: &Path, cfg: Config) -> Result<GemmaBackend, LoadError> {
+            Self::from_safetensors_on(dir, cfg, Device::Cpu)
+        }
+    }
+}
+
+#[cfg(feature = "gemma-loader")]
+pub use load::LoadError;

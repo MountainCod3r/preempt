@@ -65,5 +65,8 @@ pub use candle_backend::{CandleBackend, Config as CandleConfig};
 #[cfg(feature = "candle")]
 pub use gemma_backend::{Config as GemmaConfig, GemmaBackend};
 
+#[cfg(feature = "gemma-loader")]
+pub use gemma_backend::LoadError;
+
 #[cfg(feature = "ort")]
 pub use gate_ort::{ContextRenderer, OrtGate, OrtGateError};

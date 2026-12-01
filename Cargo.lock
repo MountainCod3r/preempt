@@ -1330,7 +1330,10 @@ name = "preempt"
 version = "0.1.0"
 dependencies = [
  "candle-core",
+ "half",
  "ort",
+ "safetensors",
+ "serde_json",
  "tokenizers 0.20.4",
 ]
 

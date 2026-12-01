@@ -52,24 +52,32 @@ cargo run --release --example measure_latency --features candle   # latency meas
 Features: `candle` (CPU backend), `cuda` (CUDA backend, `CandleBackend::cuda`),
 `ort` (ONNX Runtime gate, `OrtGate`).
 
-### The Gemma backend (main-model integration, Stage 1)
+### The Gemma backend (main-model integration)
 
-`GemmaBackend` (`src/gemma_backend.rs`) is the decoder that will serve the real
-main model through the preemptible layer loop. Its architecture is faithful to
-Gemma 3 — causal decode with **grouped-query attention**, **RoPE**, alternating
+`GemmaBackend` (`src/gemma_backend.rs`) is the decoder that serves the real main
+model through the preemptible layer loop. Its architecture is faithful to
+Gemma 3 — causal decode with **grouped-query attention**, **QK-norm**, **RoPE**
+with separate global (1M) / local (10k) bases and linear scaling, alternating
 **sliding-window / full** attention layers (one global layer in six), a **GeGLU**
-MLP, and the explicit-`head_dim` layout (`n_heads * head_dim != hidden`) — but
-its weights are **random** for now. Stage 1 proves the layer-by-layer decode and
-preemption correctness of the architecture; Stage 2 loads the real Gemma 3 27B
-weights onto it.
+MLP, the **sandwich (pre + post) norm** structure, and tied embeddings scaled by
+`sqrt(hidden)` on input.
+
+- **Stage 1** (done) — random weights; proves layer-by-layer decode + preemption
+  correctness.
+- **Stage 2a** (done) — `GemmaBackend::from_safetensors` (feature `gemma-loader`)
+  maps the real HF weight names onto the decoder, transposing projections and
+  tying embeddings; validated against an independent f32 reference (exact logit
+  match) and a bf16 round-trip.
 
 ```bash
 cargo test --features candle --test gemma_backend   # decode + preemption + sliding-window
+cargo test --features gemma-loader --test gemma_loader   # weight loading + numeric parity
 ```
 
 `GemmaConfig::gemma3_27b()` is the exact text-config reference (hidden 5376, 62
 layers, 32 Q / 16 KV heads, `head_dim` 128, `intermediate` 21504, sliding window
-1024, `query_pre_attn_scalar` 168).
+1024, `query_pre_attn_scalar` 168). **Stage 2b** is the 54 GB download + numeric
+parity against HF on the DGX Spark.
 
 ## The decision gate (research)
 
@@ -124,10 +132,12 @@ complete on `research/decision-gate`. Classifier — trained on the DGX Spark
 `OrtGate` (feature `ort`) — load `fork.onnx` + `tokenizer.json`, supply the main
 model's detokenizer via `OrtGate::with_renderer`.
 
-Main-model integration: **Stage 1 complete** — the Gemma-3-style decoder backend
-(RoPE + GQA + sliding-window + GeGLU, explicit `head_dim`) decodes and survives
-preemption with random weights. **Stage 2 next** — load real Gemma 3 27B weights
-and config.
+Main-model integration: **Stage 1 + 2a complete** — the Gemma-3-faithful
+decoder (RoPE + GQA + QK-norm + sliding-window + sandwich norms + GeGLU) decodes
+and survives preemption with random weights, and the weight loader maps the real
+HF checkpoint onto it with exact numeric parity against an independent
+reference. **Stage 2b next** — download real Gemma 3 27B and verify end-to-end
+on the DGX Spark.
 
 ## License
 
