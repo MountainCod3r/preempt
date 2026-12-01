@@ -18,9 +18,18 @@
 
 ARG CUDA_VERSION=13.0.0
 ARG RUST_VERSION=1.98
+# The GPU isn't reachable during `docker build` (only `docker run --gpus all`),
+# so candle-kernels can't auto-detect the arch via nvidia-smi. Set it explicitly:
+# sm_121 is the NVIDIA GB10 (DGX Spark). Override for other hardware.
+ARG CUDA_COMPUTE_CAP=121
 
 # ---- builder ---------------------------------------------------------------
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04 AS builder
+
+# Re-declared inside the stage so the pre-FROM build-args are usable in RUN.
+ARG RUST_VERSION
+ARG CUDA_COMPUTE_CAP
+ENV CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         curl ca-certificates build-essential pkg-config && \
@@ -33,10 +42,14 @@ WORKDIR /app
 
 # Warm the dependency cache: compiles candle-core + its CUDA kernels, axum,
 # tokio, tokenizers — once, so source changes rebuild only `preempt`.
+# Stub out every declared example (cargo validates the manifest even when a
+# given example's required-features aren't enabled).
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src examples && \
     echo '// stub (dependency warm-up)' > src/lib.rs && \
-    echo 'fn main() {}' > examples/preempt_server.rs && \
+    for e in measure_latency gemma_parity gemma_serve gemma_latency preempt_server; do \
+        echo 'fn main() {}' > "examples/$e.rs"; \
+    done && \
     cargo build --release --features "server cuda" --example preempt_server
 
 # Build the real server (touch sources so cargo rebuilds despite preserved mtimes).
