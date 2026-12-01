@@ -52,6 +52,25 @@ cargo run --release --example measure_latency --features candle   # latency meas
 Features: `candle` (CPU backend), `cuda` (CUDA backend, `CandleBackend::cuda`),
 `ort` (ONNX Runtime gate, `OrtGate`).
 
+### The Gemma backend (main-model integration, Stage 1)
+
+`GemmaBackend` (`src/gemma_backend.rs`) is the decoder that will serve the real
+main model through the preemptible layer loop. Its architecture is faithful to
+Gemma 3 — causal decode with **grouped-query attention**, **RoPE**, alternating
+**sliding-window / full** attention layers (one global layer in six), a **GeGLU**
+MLP, and the explicit-`head_dim` layout (`n_heads * head_dim != hidden`) — but
+its weights are **random** for now. Stage 1 proves the layer-by-layer decode and
+preemption correctness of the architecture; Stage 2 loads the real Gemma 3 27B
+weights onto it.
+
+```bash
+cargo test --features candle --test gemma_backend   # decode + preemption + sliding-window
+```
+
+`GemmaConfig::gemma3_27b()` is the exact text-config reference (hidden 5376, 62
+layers, 32 Q / 16 KV heads, `head_dim` 128, `intermediate` 21504, sliding window
+1024, `query_pre_attn_scalar` 168).
+
 ## The decision gate (research)
 
 On a *deliberation* interrupt (distinct from reaction interrupts like safety
@@ -104,6 +123,11 @@ complete on `research/decision-gate`. Classifier — trained on the DGX Spark
 (`small` preset: 0.79 AUROC @ 1.66 ms); served behind the `Gate` trait via the
 `OrtGate` (feature `ort`) — load `fork.onnx` + `tokenizer.json`, supply the main
 model's detokenizer via `OrtGate::with_renderer`.
+
+Main-model integration: **Stage 1 complete** — the Gemma-3-style decoder backend
+(RoPE + GQA + sliding-window + GeGLU, explicit `head_dim`) decodes and survives
+preemption with random weights. **Stage 2 next** — load real Gemma 3 27B weights
+and config.
 
 ## License
 
