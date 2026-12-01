@@ -163,6 +163,12 @@ impl<B: Backend> Session<B> {
         &self.backend
     }
 
+    /// Mutable access to the backend (diagnostics: e.g. clearing layer timings
+    /// after a warm-up pass).
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
     /// Number of tokens whose forward pass is fully complete.
     pub fn processed(&self) -> usize {
         self.pos

@@ -241,6 +241,8 @@ pub struct GemmaBackend {
     rope_local: Option<RopeCache>,
     pending_steer: Option<Vec<f32>>,
     layer_times: Vec<Duration>,
+    /// Per-chunk `lm_head` durations (interior mutability: `logits_chunk` is `&self`).
+    logits_times: std::cell::RefCell<Vec<Duration>>,
 }
 
 impl GemmaBackend {
@@ -281,6 +283,7 @@ impl GemmaBackend {
             rope_local: None,
             pending_steer: None,
             layer_times: Vec::new(),
+            logits_times: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -321,6 +324,21 @@ impl GemmaBackend {
 
     pub fn layer_times(&self) -> &[Duration] {
         &self.layer_times
+    }
+
+    /// Per-chunk `lm_head` durations.
+    pub fn logits_times(&self) -> std::cell::Ref<'_, Vec<Duration>> {
+        self.logits_times.borrow()
+    }
+
+    /// Clear accumulated layer timings (to time a clean post-warm-up pass).
+    pub fn clear_layer_times(&mut self) {
+        self.layer_times.clear();
+    }
+
+    /// Clear accumulated `lm_head` chunk timings.
+    pub fn clear_logits_times(&self) {
+        self.logits_times.borrow_mut().clear();
     }
 
     /// Whether layer `layer` uses full (global) attention.
@@ -516,18 +534,24 @@ impl Backend for GemmaBackend {
     }
 
     fn logits_chunk(&self, i: usize) -> Vec<f32> {
+        let t0 = Instant::now();
         let h = self.residual.as_ref().unwrap();
         // The final norm is recomputed per chunk; it is O(hidden) and negligible
         // next to the O(hidden * chunk) matmul this splits.
         let x = rms_norm(h, &self.final_norm, self.cfg.eps).unwrap();
-        x.matmul(&self.lm_chunks[i])
+        let out = x
+            .matmul(&self.lm_chunks[i])
             .unwrap()
             .squeeze(0)
             .unwrap()
             .to_dtype(DType::F32)
             .unwrap()
             .to_vec1::<f32>()
-            .unwrap()
+            .unwrap();
+        // On CUDA the `to_vec1` host copy synchronizes the kernel, so this
+        // reflects actual execution (a no-op concern on CPU).
+        self.logits_times.borrow_mut().push(t0.elapsed());
+        out
     }
 
     fn fork(&self) -> Self {
@@ -548,6 +572,7 @@ impl Backend for GemmaBackend {
             rope_local: self.rope_local.as_ref().map(clone_rope),
             pending_steer: self.pending_steer.clone(),
             layer_times: Vec::new(),
+            logits_times: std::cell::RefCell::new(Vec::new()),
         }
     }
 }
@@ -844,6 +869,17 @@ mod load {
         /// model's large MLP intermediates don't overflow (f16's 65504 max does).
         pub fn from_safetensors_bf16(dir: &Path, cfg: Config) -> Result<GemmaBackend, LoadError> {
             Self::from_safetensors_on(dir, cfg, Device::Cpu, candle_core::DType::BF16)
+        }
+
+        /// CUDA, bf16 convenience wrapper (requires the `cuda` feature).
+        #[cfg(feature = "cuda")]
+        pub fn from_safetensors_cuda(
+            dir: &Path,
+            cfg: Config,
+            ordinal: usize,
+        ) -> Result<GemmaBackend, LoadError> {
+            let device = Device::new_cuda(ordinal).map_err(LoadError::Candle)?;
+            Self::from_safetensors_on(dir, cfg, device, candle_core::DType::BF16)
         }
     }
 }

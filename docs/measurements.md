@@ -114,3 +114,50 @@ tighter bound is ever needed, the same chunking applies to the layer GEMMs
 (QKV/output/MLP projections) — a kernel change, not an architecture change; the
 scheduler, `Control` token, and continuation state are untouched.
 
+---
+
+## GPU: Gemma 3 27B on the DGX Spark (GB10, CUDA)
+
+The same `Backend` layer loop, but with the **real** main model — Gemma 3 27B in
+bf16 — on the NVIDIA GB10 (Grace-Blackwell, 128 GB unified memory, compute
+capability 12.1, CUDA 13.0). This is the number the whole design exists for: the
+per-layer preemption bound of a real 27B model on real GPU hardware.
+
+A warm-up pass runs before timing: the first bf16 kernel invocation JIT-compiles
+the PTX for sm_121, a one-time ~7 s cost that would otherwise dominate `max`.
+
+```
+cargo run --release --features "gemma-loader cuda" --example gemma_latency -- \
+    <model_dir> cuda <tokens> [interval_ms]
+```
+
+### Pure decode (8 tokens, post-warm-up; 496 layer samples)
+
+| distribution | median | mean | p95 | p99 | max |
+|---|---|---|---|---|---|
+| **layer time** | 4.09 ms | 4.19 ms | 5.01 ms | 5.39 ms | 5.58 ms |
+| lm_head chunk time | 0.26 ms | 0.27 ms | 0.35 ms | 0.39 ms | 0.66 ms |
+| step time (poll interval) | 0.37 ms | 2.16 ms | 4.59 ms | 5.19 ms | 5.59 ms |
+
+### Preemption latency (16 tokens, 2 ms interrupt interval)
+
+| distribution | median | mean | p95 | p99 | max |
+|---|---|---|---|---|---|
+| layer time | 4.08 ms | 4.11 ms | 4.23 ms | 5.06 ms | 5.57 ms |
+| step time (poll interval) | 0.28 ms | 2.12 ms | 4.15 ms | 4.78 ms | 5.59 ms |
+| **preemption latency** | 1.61 ms | 1.49 ms | 2.11 ms | 2.89 ms | 3.43 ms |
+
+### What the GPU numbers say
+
+1. **The real 27B's per-layer time on the GB10 is ~4.1 ms** — that is the
+   layer-granularity preemption bound, on the real model, on real hardware.
+2. **Preemption latency is ~1.6 ms median / ~2.9 ms p99 / ~3.4 ms max** — *less
+   than one layer*, because an interrupt that lands mid-step waits only for the
+   remainder of that step (uniformly distributed, hence ~half a step on
+   average). The bound holds: **preemption latency ≤ one layer ≈ 4.1 ms**.
+3. **The tiled `lm_head` is negligible** (0.26 ms/chunk, 65 chunks over
+   `vocab=262208`): the layer, not the `lm_head`, is the ceiling. The chunking
+   that mattered so much on CPU (13 ms → 4 ms) is a non-issue on GPU.
+4. **One cold-start caveat**: the first bf16 kernel call JIT-compiles the PTX
+   (~7 s). A production runtime would pre-warm (or precompile to cubin) at load.
+

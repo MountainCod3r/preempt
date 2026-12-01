@@ -143,8 +143,9 @@ Main-model integration: **complete** — the Gemma-3-faithful decoder (RoPE + GQ
 in bf16 and matches HF transformers' logits (same argmax). The full pipeline is
 wired end-to-end: `Scheduler` + `Deliberate` interrupt + the trained `OrtGate`
 (classifier) + the real backend + the main tokenizer as the gate's detokenizer,
-verified on the DGX Spark (generation + Branch decision + fork). Remaining:
-measure per-layer preemption latency on the GPU (the `cuda` backend).
+verified on the DGX Spark (generation + Branch decision + fork). The CUDA
+backend runs on the GB10: **~4.1 ms/layer** and **~1.6 ms median preemption
+latency** (see `docs/measurements.md`).
 
 ## License
 

@@ -55,5 +55,9 @@ required-features = ["gemma-loader"]
 name = "gemma_serve"
 required-features = ["gemma-loader", "ort"]
 
+[[example]]
+name = "gemma_latency"
+required-features = ["gemma-loader"]
+
 [profile.release]
 lto = "thin"
