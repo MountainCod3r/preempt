@@ -1,0 +1,58 @@
+# syntax=docker/dockerfile:1.7
+
+# ---------------------------------------------------------------------------
+# Preempt — Gemma 3 model server (CUDA).
+#
+# Build on the GPU host (aarch64):
+#   docker build -f Dockerfile.server -t preempt-server .
+# Run (weights mounted read-only; `--gpus all` needs the NVIDIA container
+# toolkit):
+#   docker run --gpus all -p 8080:8080 \
+#       -v ~/preempt/models/gemma-3-27b-it:/models/gemma-3-27b-it:ro \
+#       preempt-server
+#
+# Then:
+#   curl localhost:8080/health
+#   curl localhost:8080/v1/completions -d '{"prompt":"The capital of France is","max_tokens":16}'
+# ---------------------------------------------------------------------------
+
+ARG CUDA_VERSION=13.0.0
+ARG RUST_VERSION=1.98
+
+# ---- builder ---------------------------------------------------------------
+FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04 AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl ca-certificates build-essential pkg-config && \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal && \
+    rm -rf /var/lib/apt/lists/*
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+WORKDIR /app
+
+# Warm the dependency cache: compiles candle-core + its CUDA kernels, axum,
+# tokio, tokenizers — once, so source changes rebuild only `preempt`.
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src examples && \
+    echo '// stub (dependency warm-up)' > src/lib.rs && \
+    echo 'fn main() {}' > examples/preempt_server.rs && \
+    cargo build --release --features "server cuda" --example preempt_server
+
+# Build the real server (touch sources so cargo rebuilds despite preserved mtimes).
+COPY . .
+RUN find src examples -type f -exec touch {} + && \
+    cargo build --release --features "server cuda" --example preempt_server
+
+# ---- runtime ---------------------------------------------------------------
+# CUDA runtime image (libcudart + driver support; no nvcc needed to run).
+FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu24.04 AS runtime
+
+COPY --from=builder /app/target/release/examples/preempt_server /usr/local/bin/preempt_server
+
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/preempt_server"]
+# The weights are mounted at /models (see the run command above).
+CMD ["--model", "/models/gemma-3-27b-it", \
+     "--tokenizer", "/models/gemma-3-27b-it/tokenizer.json", \
+     "--device", "cuda", "--host", "0.0.0.0", "--port", "8080"]

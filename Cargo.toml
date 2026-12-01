@@ -28,6 +28,11 @@ tokenizers = { version = "0.20", optional = true }
 safetensors = { version = "0.8", optional = true }
 serde_json = { version = "1", optional = true }
 half = { version = "2", optional = true }
+# The model server (feature `server`): axum + tokio HTTP layer.
+axum = { version = "0.7", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal"], optional = true }
+tokio-stream = { version = "0.1", features = ["sync"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
 
 [features]
 default = []
@@ -42,6 +47,9 @@ ort = ["dep:ort", "dep:tokenizers"]
 # safetensors shards, maps/transposes them onto the decoder, and ties the
 # embeddings. Implies `candle`.
 gemma-loader = ["candle", "dep:safetensors", "dep:serde_json", "dep:half"]
+# HTTP model server (axum + tokio) serving Gemma 3 behind the preemptible
+# runtime. Implies `gemma-loader`.
+server = ["gemma-loader", "dep:tokenizers", "dep:axum", "dep:tokio", "dep:tokio-stream", "dep:serde"]
 
 [[example]]
 name = "measure_latency"
@@ -58,6 +66,10 @@ required-features = ["gemma-loader", "ort"]
 [[example]]
 name = "gemma_latency"
 required-features = ["gemma-loader"]
+
+[[example]]
+name = "preempt_server"
+required-features = ["server"]
 
 [profile.release]
 lto = "thin"

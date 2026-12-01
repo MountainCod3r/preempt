@@ -8,3 +8,16 @@ target/
 # Documentation (not needed to build)
 *.md
 docs/
+
+# Large local dirs (Python venv, downloaded weights, training artifacts)
+.venv/
+models/
+training/
+*.log
+*.jsonl
+*.pt
+*.onnx
+*.safetensors
+build_kernels.log
+build_cuda.log
+download.log
