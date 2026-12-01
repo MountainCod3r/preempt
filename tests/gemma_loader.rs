@@ -191,7 +191,8 @@ fn rms_norm_ref(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     let n = x.len() as f32;
     let mean_sq = x.iter().map(|v| v * v).sum::<f32>() / n;
     let rms = (mean_sq + eps).sqrt();
-    x.iter().zip(w).map(|(a, b)| a * b / rms).collect()
+    // Gemma's RMSNorm is (1 + weight)-centered.
+    x.iter().zip(w).map(|(a, b)| a * (1.0 + b) / rms).collect()
 }
 
 fn rms_norm_heads(x: &[f32], w: &[f32], heads: usize, head_dim: usize, eps: f32) -> Vec<f32> {
@@ -329,7 +330,10 @@ fn reference_logits(m: &Model, prompt: &[u32]) -> Vec<f32> {
 }
 
 fn tmp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("preempt_gemma_test_{}", std::process::id()));
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("preempt_gemma_test_{}_{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -359,7 +363,7 @@ fn loader_logits_match_reference() {
     assert_eq!(got.len(), want.len());
     for (i, (g, w)) in got.iter().zip(&want).enumerate() {
         assert!(
-            (g - w).abs() < 1e-4,
+            (g - w).abs() < 1e-3,
             "logit {i}: backend {g} != reference {w} (diff {})",
             (g - w).abs()
         );

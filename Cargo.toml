@@ -37,5 +37,9 @@ gemma-loader = ["candle", "dep:safetensors", "dep:serde_json", "dep:half"]
 name = "measure_latency"
 required-features = ["candle"]
 
+[[example]]
+name = "gemma_parity"
+required-features = ["gemma-loader"]
+
 [profile.release]
 lto = "thin"

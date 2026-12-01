@@ -145,19 +145,26 @@ fn rand1(shape: (usize,), device: &Device) -> Tensor {
     Tensor::rand(-0.02f32, 0.02f32, shape, device).unwrap()
 }
 
-/// RMSNorm over the *last* dimension (works for both `[1, hidden]` and
-/// `[1, heads, 1, head_dim]`). Dtype-preserving: the weight and input must
-/// share a dtype (they always do — both come from the same loaded/random set).
+/// Gemma RMSNorm over the *last* dimension (works for both `[1, hidden]` and
+/// `[1, heads, 1, head_dim]`). Gemma's norm is `(1 + weight)`-centered (the
+/// weights are initialized to zero) and computes in f32 internally.
 fn rms_norm(x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor> {
-    let dim = x.rank() - 1;
-    let n = x.dim(dim)? as f64;
-    let mean_sq = x.sqr()?.sum_keepdim(dim)?.affine(1.0 / n, 0.0)?;
+    let dtype = x.dtype();
+    let xf = x.to_dtype(DType::F32)?;
+    let dim = xf.rank() - 1;
+    let n = xf.dim(dim)? as f64;
+    let mean_sq = xf.sqr()?.sum_keepdim(dim)?.affine(1.0 / n, 0.0)?;
     let rms = mean_sq.affine(1.0, eps as f64)?.sqrt()?;
-    x.broadcast_div(&rms)?.broadcast_mul(w)
+    // (1 + weight), matching Gemma's 1-centered RMSNorm.
+    let w1 = w.to_dtype(DType::F32)?.affine(1.0, 1.0)?;
+    xf.broadcast_div(&rms)?.broadcast_mul(&w1)?.to_dtype(dtype)
 }
 
 fn softmax(x: &Tensor, dim: usize) -> Result<Tensor> {
-    let e = x.exp()?;
+    // Subtract the max for numerical stability — essential in f16, where `exp`
+    // overflows at ~11.09 (attention scores on a real model reach that).
+    let max = x.max_keepdim(dim)?;
+    let e = x.broadcast_sub(&max)?.exp()?;
     let s = e.sum_keepdim(dim)?;
     e.broadcast_div(&s)
 }
@@ -677,6 +684,26 @@ mod load {
                 };
                 Tensor::from_vec(out, shape, device).map_err(LoadError::Candle)
             }
+            candle_core::DType::BF16 => {
+                let out: Vec<bf16> = match view.dtype() {
+                    Dtype::F32 => data
+                        .chunks_exact(4)
+                        .map(|b| bf16::from_f32(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+                        .collect(),
+                    Dtype::F16 => data
+                        .chunks_exact(2)
+                        .map(|b| {
+                            bf16::from_f32(f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+                        })
+                        .collect(),
+                    Dtype::BF16 => data
+                        .chunks_exact(2)
+                        .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+                        .collect(),
+                    other => return Err(LoadError::UnsupportedDtype(format!("{other:?}"))),
+                };
+                Tensor::from_vec(out, shape, device).map_err(LoadError::Candle)
+            }
             other => Err(LoadError::UnsupportedDtype(format!("target {other:?}"))),
         }
     }
@@ -810,6 +837,13 @@ mod load {
         /// CPU, f16 convenience wrapper around [`GemmaBackend::from_safetensors_on`].
         pub fn from_safetensors_f16(dir: &Path, cfg: Config) -> Result<GemmaBackend, LoadError> {
             Self::from_safetensors_on(dir, cfg, Device::Cpu, candle_core::DType::F16)
+        }
+
+        /// CPU, bf16 convenience wrapper around [`GemmaBackend::from_safetensors_on`].
+        /// bf16 is Gemma 3's native dtype: it has f32's exponent range, so the
+        /// model's large MLP intermediates don't overflow (f16's 65504 max does).
+        pub fn from_safetensors_bf16(dir: &Path, cfg: Config) -> Result<GemmaBackend, LoadError> {
+            Self::from_safetensors_on(dir, cfg, Device::Cpu, candle_core::DType::BF16)
         }
     }
 }

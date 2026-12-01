@@ -68,16 +68,22 @@ MLP, the **sandwich (pre + post) norm** structure, and tied embeddings scaled by
   maps the real HF weight names onto the decoder, transposing projections and
   tying embeddings; validated against an independent f32 reference (exact logit
   match) and a bf16 round-trip.
+- **Stage 2b** (done) — the real 27B loads and its logits **match HF
+  transformers** (same argmax, overlapping top-5). The compute dtype is **bf16**
+  (Gemma's native dtype): f16 overflows on the 21504-wide MLP intermediates.
 
 ```bash
 cargo test --features candle --test gemma_backend   # decode + preemption + sliding-window
 cargo test --features gemma-loader --test gemma_loader   # weight loading + numeric parity
+# on a host with the weights + rustc (the DGX Spark):
+cargo run --release --features gemma-loader --example gemma_parity -- \
+    <model_dir> <ref.json> bf16
 ```
 
 `GemmaConfig::gemma3_27b()` is the exact text-config reference (hidden 5376, 62
 layers, 32 Q / 16 KV heads, `head_dim` 128, `intermediate` 21504, sliding window
-1024, `query_pre_attn_scalar` 168). **Stage 2b** is the 54 GB download + numeric
-parity against HF on the DGX Spark.
+1024, `query_pre_attn_scalar` 168). The Gemma 3 27B checkpoint is at
+`~/preempt/models/gemma-3-27b-it` on the Spark.
 
 ## The decision gate (research)
 
@@ -132,12 +138,11 @@ complete on `research/decision-gate`. Classifier — trained on the DGX Spark
 `OrtGate` (feature `ort`) — load `fork.onnx` + `tokenizer.json`, supply the main
 model's detokenizer via `OrtGate::with_renderer`.
 
-Main-model integration: **Stage 1 + 2a complete** — the Gemma-3-faithful
-decoder (RoPE + GQA + QK-norm + sliding-window + sandwich norms + GeGLU) decodes
-and survives preemption with random weights, and the weight loader maps the real
-HF checkpoint onto it with exact numeric parity against an independent
-reference. **Stage 2b next** — download real Gemma 3 27B and verify end-to-end
-on the DGX Spark.
+Main-model integration: **complete through Stage 2b** — the Gemma-3-faithful
+decoder (RoPE + GQA + QK-norm + sliding-window + sandwich norms + GeGLU) loads
+the real Gemma 3 27B in bf16 and matches HF transformers' logits (same argmax).
+Remaining: wire the real backend into the scheduler + `OrtGate` end-to-end and
+measure per-layer preemption latency on the GPU.
 
 ## License
 
