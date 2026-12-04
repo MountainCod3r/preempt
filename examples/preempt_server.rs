@@ -228,9 +228,11 @@ fn session_config() -> SessionConfig {
 }
 
 impl ChatEngine {
-    /// Tokenize a user message wrapped in the Gemma 3 chat template:
-    /// `<start_of_turn>user\n{text}<end_of_turn>\n<start_of_turn>model\n`.
-    fn tokenize_user_turn(&self, text: &str) -> Vec<u32> {
+    /// Tokenize a user message wrapped in the Gemma 3 chat template. When
+    /// `close_previous` is set (interrupting a running generation), an
+    /// `<end_of_turn>` is prepended to close the model's unfinished turn before
+    /// the new user turn.
+    fn tokenize_user_turn(&self, text: &str, close_previous: bool) -> Vec<u32> {
         let sot = self.tokenizer.token_to_id("<start_of_turn>").unwrap_or(105);
         let eot = self.tokenizer.token_to_id("<end_of_turn>").unwrap_or(106);
         let enc = |s: &str| -> Vec<u32> {
@@ -239,7 +241,12 @@ impl ChatEngine {
                 .map(|e| e.get_ids().to_vec())
                 .unwrap_or_default()
         };
-        let mut ids = vec![sot];
+        let mut ids = Vec::new();
+        if close_previous {
+            ids.push(eot);
+            ids.extend(enc("\n"));
+        }
+        ids.push(sot);
         ids.extend(enc("user\n"));
         ids.extend(enc(text.trim()));
         ids.push(eot);
@@ -279,14 +286,17 @@ impl ChatEngine {
     /// and consult the gate (fold vs branch); otherwise just fold it in.
     fn handle_message(&mut self, conv: String, text: String) -> broadcast::Receiver<Chunk> {
         let rx = self.ensure(conv.clone());
-        let tokens = self.tokenize_user_turn(&text);
+
+        // Whether we're interrupting a running generation.
+        let generating = self.convs.get(&conv).map(|c| c.generating).unwrap_or(false);
+        let tokens = self.tokenize_user_turn(&text, generating);
 
         let conv_ref = self.convs.get_mut(&conv).unwrap();
 
         // Deliberate only when a response is actually being generated — this is
         // the preemption case. The first message (or one after a finished turn)
         // simply folds in.
-        if conv_ref.generating {
+        if generating {
             conv_ref.main.control.request_preempt(1);
 
             let context = Context {
