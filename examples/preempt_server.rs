@@ -203,6 +203,9 @@ struct Conversation {
     stream: broadcast::Sender<Chunk>,
     main: SessionState,
     branches: Vec<SessionState>,
+    /// True while a response is actively being generated (a new message then
+    /// interrupts + deliberates); false when idle.
+    generating: bool,
 }
 
 struct ChatEngine {
@@ -253,54 +256,62 @@ impl ChatEngine {
                         finished: false,
                     },
                     branches: Vec::new(),
+                    generating: false,
                 },
             );
         }
         self.convs[&conv].stream.subscribe()
     }
 
-    /// Handle a new user message: interrupt any running generation, consult the
-    /// gate (fold vs branch), and act.
+    /// Handle a new user message: if a response is being generated, interrupt it
+    /// and consult the gate (fold vs branch); otherwise just fold it in.
     fn handle_message(&mut self, conv: String, text: String) -> broadcast::Receiver<Chunk> {
         let rx = self.ensure(conv.clone());
         let tokens = self.tokenize(&text);
 
         let conv_ref = self.convs.get_mut(&conv).unwrap();
-        // Preempt the running generation (cooperative: observed at the next
-        // layer boundary in `step`).
-        conv_ref.main.control.request_preempt(1);
 
-        // Ask the gate: fold (inject) or branch (fork a divergent path)?
-        let context = Context {
-            generated_tokens: conv_ref.main.session.generated().to_vec(),
-        };
-        let question = Deliberation {
-            prompt: format!(
-                "New message arrived mid-generation: \"{}\". Should the agent \
-                 fold this into its current path, or fork a divergent branch?",
-                text
-            ),
-            inject: None,
-        };
-        let decision = self.gate.decide(&question, &context);
+        // Deliberate only when a response is actually being generated — this is
+        // the preemption case. The first message (or one after a finished turn)
+        // simply folds in.
+        if conv_ref.generating {
+            conv_ref.main.control.request_preempt(1);
 
-        if matches!(decision.action, Action::Branch) {
-            // Fork the pre-interrupt state: the branch continues WITHOUT the new
-            // message, exploring the "what if we didn't fold" path.
-            let branch_id = self.next_branch;
-            self.next_branch += 1;
-            let fork_len = conv_ref.main.session.generated().len();
-            let branch_session = conv_ref.main.session.fork(branch_id as u64);
-            let _ = conv_ref
-                .stream
-                .send(Chunk { b: branch_id, c: String::new(), r: String::new(), new: true, done: false });
-            conv_ref.branches.push(SessionState {
-                session: branch_session,
-                control: Control::new(),
-                branch: branch_id,
-                streamed: fork_len,
-                finished: false,
-            });
+            let context = Context {
+                generated_tokens: conv_ref.main.session.generated().to_vec(),
+            };
+            let question = Deliberation {
+                prompt: format!(
+                    "New message arrived mid-generation: \"{}\". Should the agent \
+                     fold this into its current path, or fork a divergent branch?",
+                    text
+                ),
+                inject: None,
+            };
+            let decision = self.gate.decide(&question, &context);
+
+            if matches!(decision.action, Action::Branch) {
+                // Fork the pre-interrupt state: the branch continues WITHOUT the
+                // new message, exploring the "what if we didn't fold" path.
+                let branch_id = self.next_branch;
+                self.next_branch += 1;
+                let fork_len = conv_ref.main.session.generated().len();
+                let branch_session = conv_ref.main.session.fork(branch_id as u64);
+                let _ = conv_ref.stream.send(Chunk {
+                    b: branch_id,
+                    c: String::new(),
+                    r: String::new(),
+                    new: true,
+                    done: false,
+                });
+                conv_ref.branches.push(SessionState {
+                    session: branch_session,
+                    control: Control::new(),
+                    branch: branch_id,
+                    streamed: fork_len,
+                    finished: false,
+                });
+            }
         }
 
         // Fold the new message into the current path regardless.
@@ -308,6 +319,7 @@ impl ChatEngine {
         conv_ref.main.session.resume();
         // Skip the injected tokens when streaming.
         conv_ref.main.streamed = conv_ref.main.session.generated().len();
+        conv_ref.generating = true;
 
         rx
     }
@@ -317,7 +329,9 @@ impl ChatEngine {
     fn step_all(&mut self) {
         for conv in self.convs.values_mut() {
             let tx = conv.stream.clone();
-            step_session(&mut conv.main, &tx, &self.tokenizer);
+            if step_session(&mut conv.main, &tx, &self.tokenizer) {
+                conv.generating = false;
+            }
             for b in conv.branches.iter_mut() {
                 step_session(b, &tx, &self.tokenizer);
             }
@@ -325,9 +339,13 @@ impl ChatEngine {
     }
 }
 
-fn step_session(st: &mut SessionState, tx: &broadcast::Sender<Chunk>, tok: &tokenizers::Tokenizer) {
+fn step_session(
+    st: &mut SessionState,
+    tx: &broadcast::Sender<Chunk>,
+    tok: &tokenizers::Tokenizer,
+) -> bool {
     if st.finished {
-        return;
+        return false;
     }
     match st.session.run(&st.control, TimeBudget::none()) {
         Yield::Token { id } => {
@@ -340,6 +358,7 @@ fn step_session(st: &mut SessionState, tx: &broadcast::Sender<Chunk>, tok: &toke
                 done: false,
             });
             st.streamed = st.session.generated().len();
+            false
         }
         Yield::Finished => {
             st.finished = true;
@@ -350,13 +369,15 @@ fn step_session(st: &mut SessionState, tx: &broadcast::Sender<Chunk>, tok: &toke
                 new: false,
                 done: true,
             });
+            true
         }
         Yield::Preempted => {
             // The interrupt was applied in `handle_message` (inject/fork); just
             // clear the flag and continue.
             st.control.clear();
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 
