@@ -208,6 +208,9 @@ struct Conversation {
     /// True while a response is actively being generated (a new message then
     /// interrupts + deliberates); false when idle.
     generating: bool,
+    /// The seq length at the start of the current response (the turn boundary),
+    /// used as the truncation target for `abandon`.
+    response_start: usize,
 }
 
 struct ChatEngine {
@@ -276,6 +279,7 @@ impl ChatEngine {
                     },
                     branches: Vec::new(),
                     generating: false,
+                    response_start: 1, // the initial prompt (BOS) is one token
                 },
             );
         }
@@ -283,64 +287,80 @@ impl ChatEngine {
     }
 
     /// Handle a new user message: if a response is being generated, interrupt it
-    /// and consult the gate (fold vs branch); otherwise just fold it in.
+    /// and consult the gate (fold / branch / abandon); otherwise just fold it in.
     fn handle_message(&mut self, conv: String, text: String) -> broadcast::Receiver<Chunk> {
         let rx = self.ensure(conv.clone());
 
-        // Whether we're interrupting a running generation.
-        let generating = self.convs.get(&conv).map(|c| c.generating).unwrap_or(false);
-        let tokens = self.tokenize_user_turn(&text, generating);
+        // Phase 1: read conversation state (immutable borrow).
+        let (generating, response_start) = {
+            let c = self.convs.get(&conv).unwrap();
+            (c.generating, c.response_start)
+        };
 
-        let conv_ref = self.convs.get_mut(&conv).unwrap();
-
-        // Deliberate only when a response is actually being generated — this is
-        // the preemption case. The first message (or one after a finished turn)
-        // simply folds in.
+        // Phase 2: deliberate (if a response is being generated).
+        let mut close_previous = generating;
+        let mut action = Action::Inject;
         if generating {
-            conv_ref.main.control.request_preempt(1);
-
             let context = Context {
-                generated_tokens: conv_ref.main.session.generated().to_vec(),
+                generated_tokens: self.convs.get(&conv).unwrap().main.session.generated().to_vec(),
             };
             let question = Deliberation {
                 prompt: format!(
                     "New message arrived mid-generation: \"{}\". Should the agent \
-                     fold this into its current path, or fork a divergent branch?",
+                     fold this into its current path, fork a divergent branch, or \
+                     abandon the current path?",
                     text
                 ),
                 inject: None,
             };
-            let decision = self.gate.decide(&question, &context);
+            action = self.gate.decide(&question, &context).action;
+            if matches!(action, Action::Abandon) {
+                // The abandoned response is dropped, so there's nothing to close.
+                close_previous = false;
+            }
+        }
 
-            if matches!(decision.action, Action::Branch) {
-                // Fork the pre-interrupt state: the branch continues WITHOUT the
-                // new message, exploring the "what if we didn't fold" path.
-                let branch_id = self.next_branch;
-                self.next_branch += 1;
-                let fork_len = conv_ref.main.session.generated().len();
-                let branch_session = conv_ref.main.session.fork(branch_id as u64);
-                let _ = conv_ref.stream.send(Chunk {
-                    b: branch_id,
-                    c: String::new(),
-                    r: String::new(),
-                    new: true,
-                    done: false,
-                });
-                conv_ref.branches.push(SessionState {
-                    session: branch_session,
-                    control: Control::new(),
-                    branch: branch_id,
-                    streamed: fork_len,
-                    finished: false,
-                });
+        // Phase 3: act (mutable borrow).
+        let tokens = self.tokenize_user_turn(&text, close_previous);
+        let conv_ref = self.convs.get_mut(&conv).unwrap();
+
+        if generating {
+            conv_ref.main.control.request_preempt(1);
+            match action {
+                Action::Branch => {
+                    // Fork the pre-interrupt state: the branch continues WITHOUT
+                    // the new message, exploring the "what if we didn't fold" path.
+                    let branch_id = self.next_branch;
+                    self.next_branch += 1;
+                    let branch_session = conv_ref.main.session.fork(branch_id as u64);
+                    let _ = conv_ref.stream.send(Chunk {
+                        b: branch_id,
+                        c: String::new(),
+                        r: String::new(),
+                        new: true,
+                        done: false,
+                    });
+                    conv_ref.branches.push(SessionState {
+                        session: branch_session,
+                        control: Control::new(),
+                        branch: branch_id,
+                        streamed: 0,
+                        finished: false,
+                    });
+                }
+                Action::Abandon => {
+                    // Roll back to the turn boundary, dropping the abandoned
+                    // response's KV cache + residual.
+                    conv_ref.main.session.truncate_to(response_start);
+                }
+                Action::Inject => {}
             }
         }
 
         // Fold the new message into the current path regardless.
         conv_ref.main.session.inject(&tokens);
         conv_ref.main.session.resume();
-        // Skip the injected tokens when streaming.
-        conv_ref.main.streamed = conv_ref.main.session.generated().len();
+        conv_ref.response_start = conv_ref.main.session.tokens().len();
         conv_ref.generating = true;
 
         rx

@@ -2,14 +2,18 @@
 
 The labeled example format is one JSON object per line (JSONL):
 
-    {"context": "...", "question": "...", "label": "fold" | "branch",
+    {"context": "...", "question": "...", "label": "fold" | "branch" | "abandon",
      "confidence": 0.9, "reason": "optional free-text rationale"}
 
 `question` is the deliberation question (what the gate is asked); `context` is a
 text rendering of the agent's state; `label` is the teacher's verdict. `reason`
-and `confidence` are metadata: `reason` is for eyeballing/analysis, `confidence`
-is for calibrating the abstain threshold (not used directly in the hard-label
-loss, though a soft-label variant is a one-line change).
+and `confidence` are metadata.
+
+Three classes:
+    0 = "fold"     — incorporate the interruption and continue the current path.
+    1 = "branch"   — keep the current path AND explore a divergent branch.
+    2 = "abandon"  — the ask is so different the current path should be killed
+                     and all effort redirected to the new ask.
 """
 
 from __future__ import annotations
@@ -18,6 +22,8 @@ import json
 
 import torch
 from torch.utils.data import Dataset
+
+LABELS = {"fold": 0, "branch": 1, "abandon": 2}
 
 
 def load_examples(path: str) -> list[dict]:
@@ -40,9 +46,9 @@ def render(example: dict) -> str:
     return f"{example['question']} [SEP] {example['context']}"
 
 
-def label_to_target(example: dict) -> float:
-    """Hard target: 1.0 for branch, 0.0 for fold."""
-    return 1.0 if example["label"] == "branch" else 0.0
+def label_to_target(example: dict) -> int:
+    """Class index: 0=fold, 1=branch, 2=abandon."""
+    return LABELS[example["label"]]
 
 
 class ForkDataset(Dataset):
@@ -62,7 +68,7 @@ class ForkDataset(Dataset):
         enc = self.tokenizer.encode(render(ex))
         ids = torch.tensor(enc.ids, dtype=torch.long)
         mask = torch.tensor(enc.attention_mask, dtype=torch.long)
-        target = torch.tensor(label_to_target(ex), dtype=torch.float32)
+        target = torch.tensor(label_to_target(ex), dtype=torch.long)
         return ids, mask, target
 
 

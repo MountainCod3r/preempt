@@ -92,8 +92,8 @@ class Block(nn.Module):
 
 
 class ForkClassifier(nn.Module):
-    """Encodes `[question] [SEP] [context]` and outputs a single logit: the
-    (uncalibrated) score for `branch` over `fold`."""
+    """Encodes `[question] [SEP] [context]` and outputs three logits: the
+    (uncalibrated) scores for `fold`, `branch`, and `abandon`."""
 
     def __init__(self, cfg: Config) -> None:
         super().__init__()
@@ -103,7 +103,7 @@ class ForkClassifier(nn.Module):
         self.drop = nn.Dropout(cfg.dropout)
         self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.num_layers)])
         self.norm = nn.LayerNorm(cfg.hidden)
-        self.head = nn.Linear(cfg.hidden, 1)
+        self.head = nn.Linear(cfg.hidden, 3)
 
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
         B, T = input_ids.shape
@@ -116,14 +116,14 @@ class ForkClassifier(nn.Module):
         # Mean pooling over non-padded tokens.
         m = attention_mask.unsqueeze(-1).to(x.dtype)
         pooled = (x * m).sum(1) / m.sum(1).clamp(min=1)
-        return self.head(pooled).squeeze(-1)  # [B]
+        return self.head(pooled)  # [B, 3] logits
 
     def num_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
     @torch.no_grad()
-    def prob_branch(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-        return torch.sigmoid(self.forward(input_ids, attention_mask))
+    def probs(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+        return torch.softmax(self.forward(input_ids, attention_mask), dim=-1)
 
 
 def build(vocab_size: int, preset: str | dict[str, int], max_len: int = 256) -> ForkClassifier:

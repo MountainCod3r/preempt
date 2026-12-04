@@ -217,6 +217,18 @@ impl<B: Backend> Session<B> {
         }
     }
 
+    /// Truncate the session to `len` tokens, discarding everything after — the
+    /// backend's KV cache and the residual/rope state for the abandoned tokens.
+    /// This is the "abandon" primitive: roll a generation back to a turn
+    /// boundary and redirect to a new ask.
+    pub fn truncate_to(&mut self, len: usize) {
+        assert!(len <= self.seq.len(), "truncate beyond sequence length");
+        self.seq.truncate(len);
+        self.pos = len;
+        self.state = DecodeState::Embed;
+        self.backend.truncate_to(len);
+    }
+
     /// Activation steering: forwarded to the backend, which applies it to the
     /// current residual (mid-token) or the next one (between tokens).
     pub fn steer(&mut self, delta: Vec<f32>) {

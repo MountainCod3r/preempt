@@ -53,4 +53,13 @@ pub trait Backend {
     fn fork(&self) -> Self
     where
         Self: Sized;
+
+    /// Truncate the KV cache (and internal state) to the first `len` positions,
+    /// discarding any tokens beyond. This is the "abandon" primitive: roll a
+    /// generation back to a turn boundary and redirect, freeing the abandoned
+    /// response's state.
+    ///
+    /// Default is a no-op (a backend with no rollback support); a backend that
+    /// keeps a growing KV cache overrides it.
+    fn truncate_to(&mut self, _len: usize) {}
 }

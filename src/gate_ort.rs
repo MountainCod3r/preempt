@@ -41,8 +41,6 @@ pub struct OrtGate {
     session: Mutex<ort::session::Session>,
     tokenizer: tokenizers::Tokenizer,
     max_len: usize,
-    /// `P(branch) >= threshold` → Branch, else Inject.
-    threshold: f32,
     /// If confidence in the chosen action is below this, abstain to the safe
     /// default (Inject).
     abstain: f32,
@@ -67,7 +65,6 @@ impl OrtGate {
             session: Mutex::new(session),
             tokenizer,
             max_len: 256,
-            threshold: 0.5,
             abstain: 0.0,
             render: Arc::new(default_renderer),
         })
@@ -75,11 +72,6 @@ impl OrtGate {
 
     pub fn with_max_len(mut self, max_len: usize) -> Self {
         self.max_len = max_len;
-        self
-    }
-
-    pub fn with_threshold(mut self, threshold: f32) -> Self {
-        self.threshold = threshold;
         self
     }
 
@@ -139,13 +131,19 @@ impl Gate for OrtGate {
         let (_, logits) = outputs["logits"]
             .try_extract_tensor::<f32>()
             .expect("logits output missing or wrong dtype");
-        let logit = logits[0];
-        let p_branch = 1.0 / (1.0 + (-logit).exp());
+        // Three logits: fold, branch, abandon. Softmax + argmax.
+        let l = [logits[0], logits[1], logits[2]];
+        let max = l[0].max(l[1]).max(l[2]);
+        let e = [(l[0] - max).exp(), (l[1] - max).exp(), (l[2] - max).exp()];
+        let sum = e[0] + e[1] + e[2];
+        let p = [e[0] / sum, e[1] / sum, e[2] / sum];
 
-        let (action, confidence) = if p_branch >= self.threshold {
-            (Action::Branch, p_branch)
+        let (action, confidence) = if p[2] >= p[0] && p[2] >= p[1] {
+            (Action::Abandon, p[2])
+        } else if p[1] >= p[0] {
+            (Action::Branch, p[1])
         } else {
-            (Action::Inject, 1.0 - p_branch)
+            (Action::Inject, p[0])
         };
 
         if confidence < self.abstain {

@@ -77,9 +77,9 @@ def train_one(
     seed: int,
 ) -> None:
     torch.manual_seed(seed)
-    # Balanced sampling: each batch is ~50/50 fold/branch regardless of the label
-    # skew, so the model actually learns both classes instead of collapsing to
-    # the majority. (Replaces the pos_weight hack, which only shifted the boundary.)
+    # Balanced sampling: each batch is ~1/3 per class regardless of the label
+    # skew, so the model learns all three classes instead of collapsing to the
+    # majority.
     counts = Counter(e["label"] for e in train_ds.examples)
     weights = [1.0 / counts[e["label"]] for e in train_ds.examples]
     sampler = WeightedRandomSampler(weights, num_samples=len(weights), replacement=True)
@@ -92,7 +92,7 @@ def train_one(
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     steps = len(train_dl) * epochs
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps)
-    loss_fn = nn.BCEWithLogitsLoss()
+    loss_fn = nn.CrossEntropyLoss()
     use_amp = device.startswith("cuda")
 
     model.train()
@@ -119,55 +119,30 @@ def train_one(
 def evaluate(model: ForkClassifier, val_ds, device: str) -> dict:
     dl = torch.utils.data.DataLoader(val_ds, batch_size=64, collate_fn=collate)
     model.eval()
-    probs, labels = [], []
+    preds, labels = [], []
     for ids, mask, target in dl:
         ids, mask = ids.to(device), mask.to(device)
-        probs.append(torch.sigmoid(model(ids, mask)).cpu())
-        labels.append(target)
-    probs = torch.cat(probs).numpy()
+        logits = model(ids, mask)  # [B, 3]
+        preds.append(logits.argmax(dim=-1).cpu())
+        labels.append(target.cpu())
+    preds = torch.cat(preds).numpy()
     labels = torch.cat(labels).numpy()
 
-    def metrics(thr: float) -> dict:
-        pred = probs >= thr
-        tp = float(((pred == 1) & (labels == 1)).sum())
-        fp = float(((pred == 1) & (labels == 0)).sum())
-        fn = float(((pred == 0) & (labels == 1)).sum())
-        tn = float(((pred == 0) & (labels == 0)).sum())
-        acc = (tp + tn) / len(labels)
+    acc = float((preds == labels).mean())
+    names = ["fold", "branch", "abandon"]
+    per_class = {}
+    for c in range(3):
+        tp = float(((preds == c) & (labels == c)).sum())
+        fp = float(((preds == c) & (labels != c)).sum())
+        fn = float(((preds != c) & (labels == c)).sum())
         prec = tp / (tp + fp) if (tp + fp) else 0.0
         rec = tp / (tp + fn) if (tp + fn) else 0.0
-        f1 = 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0
-        return {"acc": acc, "precision": prec, "recall": rec, "f1": f1}
-
-    # Best-F1 threshold (the fair operating point given the label skew).
-    best = None
-    for t in sorted(set(probs.tolist())):
-        m = metrics(t)
-        if best is None or m["f1"] > best["f1"]:
-            best = m
-
-    return {
-        "probs": probs,
-        "labels": labels,
-        "at_0.5": metrics(0.5),
-        "best": best,
-        "auroc": _auroc(probs, labels),
-    }
-
-
-def _auroc(probs: np.ndarray, labels: np.ndarray) -> float:
-    """Rank-based AUC (Mann-Whitney U), threshold-independent."""
-    n_pos = float((labels == 1).sum())
-    n_neg = float((labels == 0).sum())
-    if n_pos == 0 or n_neg == 0:
-        return float("nan")
-    order = np.argsort(-probs)  # descending
-    ranks = np.empty(len(probs))
-    ranks[order] = np.arange(1, len(probs) + 1)
-    pos_ranks = ranks[labels == 1]
-    # Descending ranks: a perfect classifier puts positives at ranks 1..n_pos,
-    # so invert the Mann-Whitney statistic to get AUC in [0,1].
-    return float(1.0 - (pos_ranks.sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
+        per_class[names[c]] = {
+            "precision": prec,
+            "recall": rec,
+            "f1": 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0,
+        }
+    return {"acc": acc, "per_class": per_class, "preds": preds, "labels": labels}
 
 
 # --------------------------------------------------------------------------- #
@@ -213,7 +188,7 @@ def export_onnx(model: ForkClassifier, max_len: int, path: str) -> None:
         path,
         input_names=["input_ids", "attention_mask"],
         output_names=["logits"],
-        opset_version=17,
+        opset_version=18,
         do_constant_folding=True,
     )
     print(f"  exported ONNX -> {path}")
@@ -244,20 +219,14 @@ def run_preset(preset: str, args, tok, train, val, device) -> dict:
     os.makedirs(out_dir, exist_ok=True)
     torch.save(model.state_dict(), os.path.join(out_dir, "model.pt"))
     export_onnx(model, args.max_len, os.path.join(out_dir, "fork.onnx"))
-    m = res["best"]
-    auc = res["auroc"]
-    print(
-        f"  auroc={auc:.3f}  best-f1: acc={m['acc']:.3f} prec={m['precision']:.3f} "
-        f"recall={m['recall']:.3f} (f1={m['f1']:.3f})  latency={lat:.2f}ms"
-    )
+    acc = res["acc"]
+    f1s = {k: f"{v['f1']:.3f}" for k, v in res["per_class"].items()}
+    print(f"  acc={acc:.3f}  f1={f1s}  latency={lat:.2f}ms")
     return {
         "preset": preset,
         "params": model.num_params(),
-        "auroc": auc,
-        "acc": m["acc"],
-        "f1": m["f1"],
-        "precision": m["precision"],
-        "recall": m["recall"],
+        "acc": acc,
+        "per_class": res["per_class"],
         "latency_ms": lat,
     }
 
@@ -290,12 +259,11 @@ def main() -> None:
 
     if args.sweep:
         rows = [run_preset(p, args, tok, train, val, device) for p in PRESETS]
-        print("\n== sweep (pick the knee: AUROC plateau vs latency) ==")
-        print(f"{'preset':8} {'params':>8} {'auroc':>7} {'acc':>6} {'f1':>6} {'lat(ms)':>8}")
+        print("\n== sweep (pick the knee: accuracy plateau vs latency) ==")
+        print(f"{'preset':8} {'params':>8} {'acc':>7} {'lat(ms)':>8}")
         for r in rows:
             print(
-                f"{r['preset']:8} {r['params']/1e6:7.2f}M {r['auroc']:7.3f} "
-                f"{r['acc']:6.3f} {r['f1']:6.3f} {r['latency_ms']:8.2f}"
+                f"{r['preset']:8} {r['params']/1e6:7.2f}M {r['acc']:7.3f} {r['latency_ms']:8.2f}"
             )
     else:
         run_preset(args.preset, args, tok, train, val, device)

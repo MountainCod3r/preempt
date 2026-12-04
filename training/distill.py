@@ -28,35 +28,42 @@ realistic examples of an autonomous agent mid-task (researching, coding, plannin
 answering, triaging) when an interruption (new information, a result, an event) arrives.
 
 In real agent workflows MOST interruptions are FOLDS — new information the agent can \
-incorporate into its current plan without changing direction (a new fact, an updated \
-estimate, feedback that refines a choice). Only SOME are BRANCHES — events that genuinely \
-force a different approach (a contradiction that invalidates the plan, a competing \
-alternative, a discovery that changes the goal). Produce roughly 2/3 fold-able and 1/3 \
-branch-worthy interruptions.
+incorporate into its current plan without changing direction. SOME are BRANCHES — events \
+that force a different approach but where the current work is still worth keeping (a \
+competing alternative, a contradiction worth exploring alongside). A FEW are ABANDONS — \
+interruptions so divergent the current task is now pointless and should be killed outright \
+(the user completely changes the goal, or new information makes the entire task obsolete).
+
+Produce roughly 55% fold-able, 30% branch-worthy, and 15% abandon-worthy interruptions.
 
 For each example emit a JSON object with exactly two keys:
 - "context": the agent's task, what it has decided or produced so far, and its goal \
 (2-3 sentences).
 - "question": one sentence describing the interruption, ending with "Should the agent fold \
-this into its current path, or fork a divergent branch?".
+this in, fork a branch, or abandon the current path?".
 
-Make the fold/branch distinction clear from the text alone. Return ONLY a JSON array of \
-{n} objects, nothing else."""
+Make the fold/branch/abandon distinction clear from the text alone. Return ONLY a JSON \
+array of {n} objects, nothing else."""
 
 
 LABEL_PROMPT = """\
 You are labeling examples for an agent's decision gate. For each, decide whether the \
-interruption is a FOLD or a BRANCH.
+interruption is a FOLD, a BRANCH, or an ABANDON.
 
 - "fold" (the DEFAULT): the interruption can be incorporated into the current plan without \
-changing the approach — new information, a refined estimate, feedback that adjusts a choice, \
-an extra detail. Label "fold" whenever the agent can simply incorporate it and continue.
-- "branch" (RARE): the interruption forces a fundamentally different approach or a separate \
-line of exploration — a contradiction that invalidates the plan, a competing alternative, a \
-discovery that changes the goal. Label "branch" only when the interruption cannot be folded in.
+changing the approach — new information, a refined estimate, feedback that adjusts a choice. \
+Label "fold" whenever the agent can simply incorporate it and continue.
+- "branch": the interruption forces a different approach, but the current work is still \
+valuable and should be kept — a competing alternative, a contradiction worth exploring \
+alongside the current path. Label "branch" when the current path should be kept AND a \
+divergent branch explored.
+- "abandon": the interruption makes the current task pointless or obsolete — the user has \
+completely changed the goal, or the new information invalidates everything done so far. \
+Label "abandon" when the current path should be killed and all effort redirected to the new \
+ask.
 
 For each example emit a JSON object with three keys:
-- "label": "fold" or "branch",
+- "label": "fold", "branch", or "abandon",
 - "confidence": a number 0.0 to 1.0 for how sure you are,
 - "reason": one short sentence.
 
@@ -198,7 +205,7 @@ def label_examples(teacher: Teacher, examples: list[dict], chunk: int = 15) -> l
         if labels is None or len(labels) != len(batch):
             raise ValueError("could not label a batch after retries")
         for ex, lab in zip(batch, labels):
-            assert lab["label"] in ("fold", "branch"), lab
+            assert lab["label"] in ("fold", "branch", "abandon"), lab
             labeled.append({**ex, **lab})
     return labeled
 
@@ -221,10 +228,11 @@ def main() -> None:
     with open(args.output, "w", encoding="utf-8") as f:
         for ex in labeled:
             f.write(json.dumps(ex, ensure_ascii=False) + "\n")
-    n_branch = sum(1 for ex in labeled if ex["label"] == "branch")
+    from collections import Counter
+    counts = Counter(ex["label"] for ex in labeled)
     print(
         f"wrote {len(labeled)} examples to {args.output} "
-        f"({n_branch} branch, {len(labeled) - n_branch} fold)"
+        f"({dict(counts)})"
     )
 
 

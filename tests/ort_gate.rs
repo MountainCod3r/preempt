@@ -47,22 +47,6 @@ fn ort_gate_decides() {
 }
 
 #[test]
-fn ort_gate_threshold_zero_forces_branch() {
-    // threshold 0.0 => P(branch) >= 0.0 is always true => always Branch.
-    let gate = load().with_threshold(0.0);
-    let d = gate.decide(
-        &Deliberation {
-            prompt: "anything".into(),
-            inject: None,
-        },
-        &Context {
-            generated_tokens: vec![],
-        },
-    );
-    assert_eq!(d.action, Action::Branch);
-}
-
-#[test]
 fn ort_gate_abstains_to_inject() {
     // abstain 1.01 => confidence < 1.01 always => always defers to Inject.
     let gate = load().with_abstain(1.01);

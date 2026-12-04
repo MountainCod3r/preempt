@@ -41,6 +41,9 @@ pub enum Action {
     Inject,
     /// Fork a divergent branch from the pre-interrupt state.
     Branch,
+    /// Abandon the current generation: the ask is so divergent that the current
+    /// path should be killed and all effort redirected to the new ask.
+    Abandon,
 }
 
 /// The gate's verdict.
@@ -63,6 +66,13 @@ impl Decision {
     pub fn branch() -> Self {
         Decision {
             action: Action::Branch,
+            confidence: 1.0,
+        }
+    }
+
+    pub fn abandon() -> Self {
+        Decision {
+            action: Action::Abandon,
             confidence: 1.0,
         }
     }

@@ -601,6 +601,24 @@ impl Backend for GemmaBackend {
             logits_times: std::cell::RefCell::new(Vec::new()),
         }
     }
+
+    fn truncate_to(&mut self, len: usize) {
+        for layer in 0..self.cfg.n_layers {
+            if let Some(k) = self.k_cache[layer].as_ref() {
+                if k.dim(2).unwrap() > len {
+                    self.k_cache[layer] = Some(k.narrow(2, 0, len).unwrap().contiguous().unwrap());
+                }
+            }
+            if let Some(v) = self.v_cache[layer].as_ref() {
+                if v.dim(2).unwrap() > len {
+                    self.v_cache[layer] = Some(v.narrow(2, 0, len).unwrap().contiguous().unwrap());
+                }
+            }
+        }
+        self.residual = None;
+        self.rope_global = None;
+        self.rope_local = None;
+    }
 }
 
 fn clone_layer(l: &Layer) -> Layer {

@@ -272,6 +272,11 @@ impl<B: Backend> Scheduler<B> {
                     self.spawn(branch);
                 }
             }
+            Action::Abandon => {
+                // Drop the snapshot and the current generation. The actual
+                // KV-cache rollback (`Session::truncate_to`) is the caller's
+                // job — the scheduler doesn't track turn boundaries.
+            }
         }
     }
 }
