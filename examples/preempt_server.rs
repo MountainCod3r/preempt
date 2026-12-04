@@ -136,6 +136,7 @@ struct ImageUrl {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)] // temperature is accepted for API compat; generation is greedy
 struct ChatRequest {
     /// Conversation id; conversations are created on first use.
     #[serde(default = "default_conversation")]
@@ -146,6 +147,7 @@ struct ChatRequest {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct CompletionRequest {
     prompt: String,
     #[serde(default = "default_max_tokens")]
@@ -226,15 +228,25 @@ fn session_config() -> SessionConfig {
 }
 
 impl ChatEngine {
-    fn tokenize(&self, text: &str) -> Vec<u32> {
-        self.tokenizer
-            .encode(text, true)
-            .map(|e| e.get_ids().to_vec())
-            .unwrap_or_default()
-    }
-
-    fn detok(&self, ids: &[u32]) -> String {
-        self.tokenizer.decode(ids, true).unwrap_or_default()
+    /// Tokenize a user message wrapped in the Gemma 3 chat template:
+    /// `<start_of_turn>user\n{text}<end_of_turn>\n<start_of_turn>model\n`.
+    fn tokenize_user_turn(&self, text: &str) -> Vec<u32> {
+        let sot = self.tokenizer.token_to_id("<start_of_turn>").unwrap_or(105);
+        let eot = self.tokenizer.token_to_id("<end_of_turn>").unwrap_or(106);
+        let enc = |s: &str| -> Vec<u32> {
+            self.tokenizer
+                .encode(s, false)
+                .map(|e| e.get_ids().to_vec())
+                .unwrap_or_default()
+        };
+        let mut ids = vec![sot];
+        ids.extend(enc("user\n"));
+        ids.extend(enc(text.trim()));
+        ids.push(eot);
+        ids.extend(enc("\n"));
+        ids.push(sot);
+        ids.extend(enc("model\n"));
+        ids
     }
 
     /// Ensure a conversation exists, returning a fresh receiver to its stream.
@@ -267,7 +279,7 @@ impl ChatEngine {
     /// and consult the gate (fold vs branch); otherwise just fold it in.
     fn handle_message(&mut self, conv: String, text: String) -> broadcast::Receiver<Chunk> {
         let rx = self.ensure(conv.clone());
-        let tokens = self.tokenize(&text);
+        let tokens = self.tokenize_user_turn(&text);
 
         let conv_ref = self.convs.get_mut(&conv).unwrap();
 
@@ -416,8 +428,6 @@ fn load_gate(_cfg: &Config, _tok: Arc<tokenizers::Tokenizer>) -> Arc<dyn Gate> {
 struct AppState {
     engine: Arc<Mutex<ChatEngine>>,
     tokenizer: Arc<tokenizers::Tokenizer>,
-    model_dir: PathBuf,
-    device: String,
 }
 
 fn load_backend(cfg: &Config) -> GemmaBackend {
@@ -619,8 +629,6 @@ async fn main() {
     let state = AppState {
         engine,
         tokenizer: tok,
-        model_dir: cfg.model_dir.clone(),
-        device: cfg.device.clone(),
     };
 
     let app = Router::new()
