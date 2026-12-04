@@ -40,12 +40,12 @@ class Settings {
 
   Future<void> save() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('settings', jsonEncode(toJson()));
+    await prefs.setString('settings_v2', jsonEncode(toJson()));
   }
 
   static Future<Settings> load() async {
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString('settings');
+    final raw = prefs.getString('settings_v2');
     if (raw == null) return Settings();
     try {
       return Settings.fromJson(jsonDecode(raw) as Map<String, dynamic>);

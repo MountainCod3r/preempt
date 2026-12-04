@@ -395,6 +395,9 @@ impl Backend for GemmaBackend {
             e = e.add(&dt).unwrap();
         }
         // RoPE tables for this position: one per base (global vs local layers).
+        // Gemma 3 applies the linear scaling (factor) to *global* (full-attention)
+        // layers only; local (sliding-window) layers use the default rope with no
+        // scaling.
         let (gc, gs) = rope_cos_sin(
             self.cfg.rope_theta,
             self.cfg.rope_scaling_factor,
@@ -405,7 +408,7 @@ impl Backend for GemmaBackend {
         );
         let (lc, ls) = rope_cos_sin(
             self.cfg.rope_local_base_freq,
-            self.cfg.rope_scaling_factor,
+            1.0,
             pos,
             self.head_dim,
             &self.device,

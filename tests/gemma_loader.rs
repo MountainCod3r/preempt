@@ -30,7 +30,7 @@ fn cfg() -> GemmaConfig {
         sliding_window: 8,
         rope_theta: 1_000_000.0,
         rope_local_base_freq: 10_000.0,
-        rope_scaling_factor: 1.0,
+        rope_scaling_factor: 8.0,
         max_len: 64,
         eps: 1e-6,
         global_every: 2,
@@ -256,6 +256,8 @@ fn reference_logits(m: &Model, prompt: &[u32]) -> Vec<f32> {
         for (li, w) in m.layers.iter().enumerate() {
             let is_global = (li % c.global_every) == (c.global_every - 1);
             let base = if is_global { c.rope_theta } else { c.rope_local_base_freq };
+            // Linear scaling applies to global (full-attention) layers only.
+            let rope_scaling = if is_global { c.rope_scaling_factor } else { 1.0 };
 
             // attention
             let x = rms_norm_ref(&residual, &w.in_norm, c.eps);
@@ -265,10 +267,10 @@ fn reference_logits(m: &Model, prompt: &[u32]) -> Vec<f32> {
 
             // RoPE per head
             let q: Vec<f32> = (0..c.n_heads)
-                .flat_map(|h| rope_ref(&q[h * c.head_dim..(h + 1) * c.head_dim], c.head_dim, base, c.rope_scaling_factor, step))
+                .flat_map(|h| rope_ref(&q[h * c.head_dim..(h + 1) * c.head_dim], c.head_dim, base, rope_scaling, step))
                 .collect();
             let k: Vec<f32> = (0..c.n_kv_heads)
-                .flat_map(|h| rope_ref(&k[h * c.head_dim..(h + 1) * c.head_dim], c.head_dim, base, c.rope_scaling_factor, step))
+                .flat_map(|h| rope_ref(&k[h * c.head_dim..(h + 1) * c.head_dim], c.head_dim, base, rope_scaling, step))
                 .collect();
 
             // append k/v to cache (k/v are [kv heads * head_dim] for this token)
