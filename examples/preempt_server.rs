@@ -91,7 +91,48 @@ fn parse_args() -> Config {
 #[derive(Deserialize)]
 struct ChatMessage {
     role: String,
-    content: String,
+    content: Content,
+}
+
+/// Message content: plain text, or an array of parts (text / image_url) for
+/// multimodal messages. The text-only Gemma backend consumes the text parts;
+/// image parts are accepted and ignored (no vision tower is loaded).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Content {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+impl Content {
+    fn text(&self) -> String {
+        match self {
+            Content::Text(s) => s.clone(),
+            Content::Parts(parts) => parts
+                .iter()
+                .filter(|p| p.kind == "text")
+                .filter_map(|p| p.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)] // image_url is accepted (multimodal API) but ignored by the text-only backend
+struct ContentPart {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default, rename = "image_url")]
+    image_url: Option<ImageUrl>,
+}
+
+#[derive(Deserialize)]
+struct ImageUrl {
+    #[allow(dead_code)]
+    url: String,
 }
 
 #[derive(Deserialize)]
@@ -165,7 +206,7 @@ fn chat_ids(tok: &tokenizers::Tokenizer, messages: &[ChatMessage]) -> Vec<u32> {
         let role = if m.role == "assistant" { "model" } else { m.role.as_str() };
         ids.push(sot);
         ids.extend(enc(&format!("{role}\n")));
-        ids.extend(enc(m.content.trim()));
+        ids.extend(enc(m.content.text().trim()));
         ids.push(eot);
     }
     // generation prompt
@@ -233,6 +274,33 @@ async fn list_models() -> impl IntoResponse {
     Json(serde_json::json!({
         "object": "list",
         "data": [{"id": MODEL_ID, "object": "model"}],
+    }))
+}
+
+/// Gemma 3 chat template (Jinja), from the model's `chat_template.json`.
+const GEMMA_CHAT_TEMPLATE: &str = r#"{{ bos_token }}
+{%- if messages[0]['role'] == 'system' -%}
+    {%- set first_user_prefix = messages[0]['content'] + '\n\n' -%}
+    {%- set loop_messages = messages[1:] -%}
+{%- else -%}
+    {%- set first_user_prefix = "" -%}
+    {%- set loop_messages = messages -%}
+{%- endif -%}
+{%- for message in loop_messages -%}
+    {%- set role = 'model' if message['role'] == 'assistant' else message['role'] -%}
+    {{ '<start_of_turn>' + role + '\n' + (first_user_prefix if loop.first else "") }}
+    {{ message['content'] | trim }}
+    {{ '<end_of_turn>\n' }}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{ '<start_of_turn>model\n' }}
+{%- endif -%}
+"#;
+
+async fn chat_template() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "model": MODEL_ID,
+        "template": GEMMA_CHAT_TEMPLATE,
     }))
 }
 
@@ -363,6 +431,7 @@ async fn main() {
     let app = Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
+        .route("/v1/chat_template", get(chat_template))
         .route("/v1/completions", post(completions))
         .route("/v1/chat/completions", post(chat_completions))
         .with_state(state);

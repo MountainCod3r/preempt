@@ -13,6 +13,8 @@ docs/
 .venv/
 models/
 training/
+# The Flutter client (not part of the Rust server image)
+client/
 *.log
 *.jsonl
 *.pt
