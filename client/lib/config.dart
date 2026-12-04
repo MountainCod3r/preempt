@@ -5,15 +5,18 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// App settings, persisted to disk via [SharedPreferences].
 class Settings {
   static const String defaultServerUrl = 'http://10.0.0.145:8200/v1';
-  static const String defaultModel = 'gemma-3-27b-it';
+  static const String defaultVllmUrl = 'http://10.0.0.145:8001/v1';
+  static const String defaultModel = 'gemma-3-4b-it';
 
-  String serverUrl;
+  String serverUrl; // the preempt runtime
+  String vllmUrl; // the "normal" vLLM baseline
   String model;
   String braveApiKey;
   String chatTemplate; // pulled from the server; empty until fetched
 
   Settings({
     this.serverUrl = defaultServerUrl,
+    this.vllmUrl = defaultVllmUrl,
     this.model = defaultModel,
     this.braveApiKey = '',
     this.chatTemplate = '',
@@ -21,6 +24,7 @@ class Settings {
 
   Map<String, dynamic> toJson() => {
         'serverUrl': serverUrl,
+        'vllmUrl': vllmUrl,
         'model': model,
         'braveApiKey': braveApiKey,
         'chatTemplate': chatTemplate,
@@ -28,6 +32,7 @@ class Settings {
 
   factory Settings.fromJson(Map<String, dynamic> j) => Settings(
         serverUrl: j['serverUrl'] as String? ?? defaultServerUrl,
+        vllmUrl: j['vllmUrl'] as String? ?? defaultVllmUrl,
         model: j['model'] as String? ?? defaultModel,
         braveApiKey: j['braveApiKey'] as String? ?? '',
         chatTemplate: j['chatTemplate'] as String? ?? '',

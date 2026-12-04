@@ -31,10 +31,28 @@ class SearchResult {
   });
 }
 
+/// One streamed token from any backend (preempt or vLLM), normalized to a
+/// common shape.
+class StreamToken {
+  final String content;
+  final String reasoning;
+  final int branch;
+  final bool branchStart;
+  final bool done;
+
+  const StreamToken({
+    this.content = '',
+    this.reasoning = '',
+    this.branch = 0,
+    this.branchStart = false,
+    this.done = false,
+  });
+}
+
 /// One chat message. `reasoning` holds chain-of-thought (shown greyed out and
 /// collapsed), `content` holds the actual answer, `images` holds uploaded
 /// images (user messages), and `links` holds weblink previews for URLs found
-/// in `content`.
+/// in `content`. `branch` marks a divergent (forked) response.
 class ChatMessage {
   final String role; // 'user' | 'assistant' | 'system'
   final String content;
@@ -42,6 +60,8 @@ class ChatMessage {
   final List<Uint8List> images;
   final List<LinkPreview> links;
   final bool streaming;
+  final int branch; // 0 = main, >0 = forked branch
+  final String source; // 'preempt' | 'vllm' (for the compare view)
 
   const ChatMessage({
     required this.role,
@@ -50,6 +70,8 @@ class ChatMessage {
     this.images = const [],
     this.links = const [],
     this.streaming = false,
+    this.branch = 0,
+    this.source = '',
   });
 
   ChatMessage copyWith({
@@ -57,6 +79,7 @@ class ChatMessage {
     String? reasoning,
     List<LinkPreview>? links,
     bool? streaming,
+    int? branch,
   }) {
     return ChatMessage(
       role: role,
@@ -65,6 +88,8 @@ class ChatMessage {
       images: images,
       links: links ?? this.links,
       streaming: streaming ?? this.streaming,
+      branch: branch ?? this.branch,
+      source: source,
     );
   }
 

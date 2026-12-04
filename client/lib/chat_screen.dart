@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -18,8 +20,21 @@ class ChatScreen extends StatefulWidget {
 
 class _ChatScreenState extends State<ChatScreen> {
   late Settings _settings;
+  final String _conversation = 'default';
+
+  // Preempt conversation: main (branch 0) + forked branches.
   final List<ChatMessage> _messages = [];
-  bool _busy = false;
+  // vLLM baseline (compare mode only).
+  final List<ChatMessage> _vllmMessages = [];
+  // branch id -> index into _messages.
+  final Map<int, int> _branchIndices = {};
+
+  StreamSubscription<StreamToken>? _preemptSub;
+  StreamSubscription<StreamToken>? _vllmSub;
+
+  bool _compare = false;
+  bool _preemptGen = false;
+  bool _vllmGen = false;
 
   @override
   void initState() {
@@ -34,6 +49,7 @@ class _ChatScreenState extends State<ChatScreen> {
       setState(() {
         _settings = Settings(
           serverUrl: _settings.serverUrl,
+          vllmUrl: _settings.vllmUrl,
           model: _settings.model,
           braveApiKey: _settings.braveApiKey,
           chatTemplate: t,
@@ -57,12 +73,23 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
+  bool get _generating => _preemptGen || _vllmGen;
+
+  // -------------------------------------------------------------------------
+  // sending
+  // -------------------------------------------------------------------------
+
   Future<void> _send(String text, List<Uint8List> images, bool search) async {
-    if (_busy) return;
+    if (_compare) {
+      await _sendCompare(text);
+    } else {
+      await _sendPreempt(text, images, search);
+    }
+  }
 
+  Future<void> _sendPreempt(
+      String text, List<Uint8List> images, bool search) async {
     var content = text;
-
-    // Web search (Brave): prepend the results as context for the model.
     if (search && text.isNotEmpty) {
       if (_settings.braveApiKey.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
@@ -85,7 +112,8 @@ class _ChatScreenState extends State<ChatScreen> {
           }
         } catch (e) {
           if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+            ScaffoldMessenger.of(context)
+                .showSnackBar(SnackBar(content: Text('$e')));
           }
         }
       }
@@ -93,68 +121,107 @@ class _ChatScreenState extends State<ChatScreen> {
 
     setState(() {
       _messages.add(ChatMessage(role: 'user', content: content, images: images));
+      _messages.add(ChatMessage(role: 'assistant', streaming: true, branch: 0));
+      _branchIndices[0] = _messages.length - 1;
+      _preemptGen = true;
     });
 
-    // The request includes all history; the streaming assistant is added after.
-    final requestMessages = List<ChatMessage>.from(_messages);
+    final request = List<ChatMessage>.from(_messages.where((m) => !m.streaming));
 
-    setState(() {
-      _messages.add(ChatMessage(role: 'assistant', streaming: true));
-      _busy = true;
-    });
-
-    final assistantIndex = _messages.length - 1;
-    var answer = '';
-    var reasoning = '';
-
-    void update() {
-      if (!mounted) return;
-      setState(() {
-        _messages[assistantIndex] = _messages[assistantIndex].copyWith(
-          content: answer,
-          reasoning: reasoning,
-          streaming: true,
-        );
-      });
-    }
-
-    try {
-      await for (final chunk in streamChat(_settings, requestMessages)) {
-        if (chunk.done) break;
-        if (chunk.content.isNotEmpty) answer += chunk.content;
-        if (chunk.reasoning.isNotEmpty) reasoning += chunk.reasoning;
-        update();
-      }
-    } catch (e) {
-      answer += '\n\n[error: $e]';
-      update();
-    }
-
-    // Weblink previews for URLs in the answer.
-    final previews = <LinkPreview>[];
-    for (final u in extractUrls(answer).take(4)) {
-      final p = await fetchLinkPreview(u);
-      if (p.title.isNotEmpty) previews.add(p);
-    }
-
-    if (!mounted) return;
-    setState(() {
-      _messages[assistantIndex] = _messages[assistantIndex].copyWith(
-        content: answer,
-        reasoning: reasoning,
-        streaming: false,
-        links: previews,
-      );
-      _busy = false;
-    });
-  }
-
-  void _copyMessage(ChatMessage m) {
-    Clipboard.setData(ClipboardData(text: m.content));
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Response copied'), duration: Duration(seconds: 1)),
+    _preemptSub?.cancel();
+    _preemptSub = streamPreempt(_settings, _conversation, request).listen(
+      (token) => _onPreemptToken(token),
+      onDone: () => setState(() => _preemptGen = false),
     );
   }
+
+  void _onPreemptToken(StreamToken token) {
+    if (!mounted) return;
+    setState(() {
+      if (token.branchStart) {
+        _messages.add(ChatMessage(
+            role: 'assistant', streaming: true, branch: token.branch));
+        _branchIndices[token.branch] = _messages.length - 1;
+        return;
+      }
+      final idx = _branchIndices[token.branch];
+      if (idx == null || idx >= _messages.length) return;
+      final m = _messages[idx];
+      _messages[idx] = m.copyWith(
+        content: m.content + token.content,
+        reasoning: m.reasoning + token.reasoning,
+        streaming: !token.done,
+      );
+      if (token.done) _preemptGen = false;
+    });
+  }
+
+  Future<void> _sendCompare(String text) async {
+    final user = ChatMessage(role: 'user', content: text);
+    setState(() {
+      _messages.add(user);
+      _messages.add(ChatMessage(role: 'assistant', streaming: true, branch: 0));
+      _branchIndices[0] = _messages.length - 1;
+      _vllmMessages.add(ChatMessage(role: 'user', content: text));
+      _vllmMessages.add(ChatMessage(
+          role: 'assistant', streaming: true, source: 'vllm'));
+      _preemptGen = true;
+      _vllmGen = true;
+    });
+
+    final request = List<ChatMessage>.from(_messages.where((m) => !m.streaming));
+    final vllmRequest =
+        List<ChatMessage>.from(_vllmMessages.where((m) => !m.streaming));
+
+    _preemptSub?.cancel();
+    _vllmSub?.cancel();
+    _preemptSub = streamPreempt(_settings, _conversation, request).listen(
+      (token) => _onPreemptToken(token),
+      onDone: () => setState(() => _preemptGen = false),
+    );
+    _vllmSub = streamOpenAi(_settings.vllmUrl, _settings.model, vllmRequest)
+        .listen((token) {
+      if (!mounted) return;
+      setState(() {
+        final last = _vllmMessages.last;
+        _vllmMessages[_vllmMessages.length - 1] = last.copyWith(
+          content: last.content + token.content,
+          reasoning: last.reasoning + token.reasoning,
+          streaming: !token.done,
+        );
+        if (token.done) _vllmGen = false;
+      });
+    });
+  }
+
+  void _stop() {
+    _preemptSub?.cancel();
+    _vllmSub?.cancel();
+    setState(() {
+      _preemptGen = false;
+      _vllmGen = false;
+      for (var i = 0; i < _messages.length; i++) {
+        if (_messages[i].streaming) {
+          _messages[i] = _messages[i].copyWith(streaming: false);
+        }
+      }
+      for (var i = 0; i < _vllmMessages.length; i++) {
+        if (_vllmMessages[i].streaming) {
+          _vllmMessages[i] = _vllmMessages[i].copyWith(streaming: false);
+        }
+      }
+    });
+  }
+
+  void _copy(ChatMessage m) {
+    Clipboard.setData(ClipboardData(text: m.content));
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Response copied'), duration: Duration(seconds: 1)));
+  }
+
+  // -------------------------------------------------------------------------
+  // build
+  // -------------------------------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
@@ -163,34 +230,139 @@ class _ChatScreenState extends State<ChatScreen> {
         title: Text('Preempt Chat — ${_settings.model}'),
         actions: [
           IconButton(
+            icon: Icon(_compare ? Icons.view_agenda_outlined : Icons.compare),
+            tooltip: _compare ? 'Single view' : 'Side-by-side (preempt vs vLLM)',
+            onPressed: () => setState(() => _compare = !_compare),
+          ),
+          IconButton(
             icon: const Icon(Icons.settings),
             tooltip: 'Settings',
             onPressed: _openSettings,
           ),
         ],
       ),
-      body: Column(
-        children: [
-          Expanded(
-            child: _messages.isEmpty
-                ? const Center(child: Text('Send a message to start.'))
-                : ListView.builder(
-                    reverse: true,
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                    itemCount: _messages.length,
-                    itemBuilder: (context, i) {
-                      final m = _messages[_messages.length - 1 - i];
-                      return MessageBubble(
-                        message: m,
-                        onCopy: m.role == 'assistant' && m.content.isNotEmpty
-                            ? () => _copyMessage(m)
-                            : null,
-                      );
-                    },
-                  ),
+      body: _compare ? _buildCompare() : _buildSingle(),
+    );
+  }
+
+  Widget _buildSingle() {
+    return Column(
+      children: [
+        Expanded(child: _messageList(_messages, showBranch: true)),
+        _inputRow(),
+      ],
+    );
+  }
+
+  Widget _buildCompare() {
+    return Column(
+      children: [
+        Expanded(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                child: Column(
+                  children: [
+                    const _PaneHeader('preempt (this runtime)'),
+                    Expanded(child: _messageList(_messages, showBranch: true)),
+                  ],
+                ),
+              ),
+              const VerticalDivider(width: 1),
+              Expanded(
+                child: Column(
+                  children: [
+                    const _PaneHeader('vLLM (baseline)'),
+                    Expanded(child: _messageList(_vllmMessages)),
+                  ],
+                ),
+              ),
+            ],
           ),
-          InputBar(onSend: _send, busy: _busy),
-        ],
+        ),
+        _inputRow(),
+      ],
+    );
+  }
+
+  Widget _inputRow() {
+    return Row(
+      children: [
+        Expanded(
+          child: InputBar(onSend: _send, busy: false),
+        ),
+        if (_generating)
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: IconButton(
+              icon: const Icon(Icons.stop_circle_outlined),
+              tooltip: 'Stop',
+              onPressed: _stop,
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _messageList(List<ChatMessage> msgs, {bool showBranch = false}) {
+    if (msgs.isEmpty) {
+      return const Center(child: Text('Send a message to start.'));
+    }
+    return ListView.builder(
+      reverse: true,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      itemCount: msgs.length,
+      itemBuilder: (context, i) {
+        final m = msgs[msgs.length - 1 - i];
+        final label = showBranch && m.role == 'assistant' && m.branch > 0
+            ? 'branch ${m.branch}'
+            : null;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (label != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  '⟳ $label',
+                  style: TextStyle(
+                      fontSize: 11,
+                      color: Theme.of(context).colorScheme.primary),
+                ),
+              ),
+            MessageBubble(
+              message: m,
+              onCopy: m.role == 'assistant' && m.content.isNotEmpty
+                  ? () => _copy(m)
+                  : null,
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _PaneHeader extends StatelessWidget {
+  final String label;
+  const _PaneHeader(this.label);
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      color: Theme.of(context).colorScheme.surfaceContainerHigh,
+      child: Text(
+        label,
+        textAlign: TextAlign.center,
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
       ),
     );
   }

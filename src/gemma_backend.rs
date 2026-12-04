@@ -88,6 +88,29 @@ impl Config {
         c
     }
 
+    /// Gemma 3 4B (text config, from `google/gemma-3-4b-it`; the smaller
+    /// same-generation sibling of 27B, used for the side-by-side vLLM baseline).
+    pub fn gemma3_4b() -> Self {
+        Config {
+            hidden: 2560,
+            n_layers: 34,
+            n_heads: 8,
+            n_kv_heads: 4,
+            head_dim: 256,
+            vocab: 262_208,
+            intermediate: 10_240,
+            sliding_window: 1024,
+            rope_theta: 1_000_000.0,
+            rope_local_base_freq: 10_000.0,
+            rope_scaling_factor: 8.0,
+            max_len: 131_072,
+            eps: 1e-6,
+            global_every: 6,
+            query_pre_attn_scalar: 256.0,
+            logits_chunk_size: 4096,
+        }
+    }
+
     /// Gemma 3 27B (text config, from `google/gemma-3-27b-it` `config.json`).
     pub fn gemma3_27b() -> Self {
         Config {

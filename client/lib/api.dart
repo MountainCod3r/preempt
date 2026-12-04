@@ -6,17 +6,7 @@ import 'package:http/http.dart' as http;
 import 'config.dart';
 import 'models.dart';
 
-/// One streamed chat delta: a piece of the answer (`content`) and/or a piece of
-/// chain-of-thought (`reasoning`).
-class ChatChunk {
-  final String content;
-  final String reasoning;
-  final bool done;
-
-  const ChatChunk({this.content = '', this.reasoning = '', this.done = false});
-}
-
-/// Pull the chat template from the server (Gemma by default).
+/// Pull the chat template from the preempt server (Gemma by default).
 Future<String> fetchChatTemplate(Settings s) async {
   try {
     final uri = Uri.parse('${s.serverUrl}/chat_template');
@@ -29,17 +19,21 @@ Future<String> fetchChatTemplate(Settings s) async {
   }
 }
 
-/// Stream a chat completion from the preempt server (OpenAI-compatible SSE).
+/// Stream a preemptible chat completion from the preempt server.
 ///
-/// Yields [ChatChunk]s as `data:` lines arrive; the final chunk has `done`.
-Stream<ChatChunk> streamChat(Settings s, List<ChatMessage> messages) async* {
+/// The server holds a persistent session per `conversation`; a new message
+/// interrupts any running generation and the gate decides fold vs branch.
+/// Yields [StreamToken]s (content/reasoning deltas, branch announcements, done).
+Stream<StreamToken> streamPreempt(
+  Settings s,
+  String conversation,
+  List<ChatMessage> messages,
+) async* {
   final uri = Uri.parse('${s.serverUrl}/chat/completions');
   final body = {
-    'model': s.model,
+    'conversation': conversation,
     'messages': messages.map((m) => m.toOpenAI()).toList(),
-    'max_tokens': 1024,
     'temperature': 0.0,
-    'stream': true,
   };
 
   final client = http.Client();
@@ -53,31 +47,85 @@ Stream<ChatChunk> streamChat(Settings s, List<ChatMessage> messages) async* {
     response = await client.send(request);
   } catch (e) {
     client.close();
-    yield ChatChunk(reasoning: 'error: could not reach server ($e)');
-    yield const ChatChunk(done: true);
+    yield StreamToken(reasoning: 'error: could not reach server ($e)');
+    yield const StreamToken(done: true);
     return;
   }
-
   if (response.statusCode != 200) {
     final err = await response.stream.bytesToString();
     client.close();
-    yield ChatChunk(reasoning: 'error: server returned ${response.statusCode}: $err');
-    yield const ChatChunk(done: true);
+    yield StreamToken(reasoning: 'error: ${response.statusCode}: $err');
+    yield const StreamToken(done: true);
     return;
   }
 
   final lines = response.stream
       .transform(utf8.decoder)
       .transform(const LineSplitter());
-
   await for (final line in lines) {
     if (!line.startsWith('data:')) continue;
     final payload = line.substring(5).trim();
     if (payload.isEmpty) continue;
-    if (payload == '[DONE]') {
-      yield const ChatChunk(done: true);
-      break;
+    try {
+      final obj = jsonDecode(payload) as Map<String, dynamic>;
+      yield StreamToken(
+        branch: (obj['b'] as num?)?.toInt() ?? 0,
+        content: (obj['c'] as String?) ?? '',
+        reasoning: (obj['r'] as String?) ?? '',
+        branchStart: (obj['new'] as bool?) ?? false,
+        done: (obj['done'] as bool?) ?? false,
+      );
+    } catch (_) {
+      // ignore malformed frames
     }
+  }
+  client.close();
+}
+
+/// Stream a completion from a standard OpenAI-compatible server (vLLM).
+Stream<StreamToken> streamOpenAi(
+  String baseUrl,
+  String model,
+  List<ChatMessage> messages,
+) async* {
+  final uri = Uri.parse('$baseUrl/chat/completions');
+  final body = {
+    'model': model,
+    'messages': messages.map((m) => m.toOpenAI()).toList(),
+    'max_tokens': 1024,
+    'temperature': 0.0,
+    'stream': true,
+  };
+
+  final client = http.Client();
+  final request = http.Request('POST', uri)
+    ..headers['Content-Type'] = 'application/json'
+    ..body = jsonEncode(body);
+
+  http.StreamedResponse response;
+  try {
+    response = await client.send(request);
+  } catch (e) {
+    client.close();
+    yield StreamToken(content: '[error: could not reach server ($e)]');
+    yield const StreamToken(done: true);
+    return;
+  }
+  if (response.statusCode != 200) {
+    final err = await response.stream.bytesToString();
+    client.close();
+    yield StreamToken(content: '[error ${response.statusCode}: $err]');
+    yield const StreamToken(done: true);
+    return;
+  }
+
+  final lines = response.stream
+      .transform(utf8.decoder)
+      .transform(const LineSplitter());
+  await for (final line in lines) {
+    if (!line.startsWith('data:')) continue;
+    final payload = line.substring(5).trim();
+    if (payload.isEmpty || payload == '[DONE]') continue;
     try {
       final obj = jsonDecode(payload) as Map<String, dynamic>;
       final delta = obj['choices']?[0]?['delta'] as Map<String, dynamic>? ?? {};
@@ -85,12 +133,13 @@ Stream<ChatChunk> streamChat(Settings s, List<ChatMessage> messages) async* {
       final reasoning =
           (delta['reasoning_content'] ?? delta['reasoning'])?.toString() ?? '';
       if (content.isNotEmpty || reasoning.isNotEmpty) {
-        yield ChatChunk(content: content, reasoning: reasoning);
+        yield StreamToken(content: content, reasoning: reasoning);
       }
     } catch (_) {
-      // ignore malformed frames
+      // ignore
     }
   }
+  yield const StreamToken(done: true);
   client.close();
 }
 
@@ -129,7 +178,6 @@ List<String> extractUrls(String text) {
   final out = <String>[];
   for (final m in _urlRe.allMatches(text)) {
     var u = m.group(0)!;
-    // strip a trailing punctuation that isn't part of the URL
     while (u.isNotEmpty && '.,;:!?)]}'.contains(u[u.length - 1])) {
       u = u.substring(0, u.length - 1);
     }

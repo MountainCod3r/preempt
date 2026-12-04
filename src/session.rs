@@ -208,6 +208,15 @@ impl<B: Backend> Session<B> {
         }
     }
 
+    /// Resume a session that finished (e.g. stopped at EOS) so newly injected
+    /// tokens are processed. This is the multi-turn primitive: a conversation
+    /// continues by injecting the next message and resuming.
+    pub fn resume(&mut self) {
+        if matches!(self.state, DecodeState::Finished) {
+            self.state = DecodeState::Embed;
+        }
+    }
+
     /// Activation steering: forwarded to the backend, which applies it to the
     /// current residual (mid-token) or the next one (between tokens).
     pub fn steer(&mut self, delta: Vec<f32>) {

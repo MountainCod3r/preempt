@@ -1,23 +1,29 @@
-//! `preempt_server` — serve Gemma 3 behind the preemptible runtime as an HTTP
+//! `preempt_server` — serve Gemma 3 through the *preemptible* runtime as an HTTP
 //! model server (OpenAI-compatible completions + chat, with SSE streaming).
 //!
-//! Each request forks the shared base backend (copy-on-write weights, fresh KV
-//! cache) and drives a preemptible `Session`; the runtime's layer-granularity
-//! poll loop is what yields each token.
+//! The chat endpoint is **preemptible**: each conversation holds a persistent
+//! `Session` (KV cache survives across turns, no re-prefill), driven by a
+//! background engine that steps sessions layer-by-layer. A new message that
+//! arrives mid-generation interrupts the running generation and the decision
+//! gate chooses **fold** (inject the new message into the current path) vs
+//! **branch** (fork a divergent path). Both paths stream tokens, tagged with a
+//! branch id, so a client can render them side-by-side.
 //!
 //! Endpoints:
-//!   GET  /health
-//!   GET  /v1/models
-//!   POST /v1/completions      { prompt, max_tokens?, temperature?, stream? }
-//!   POST /v1/chat/completions { messages, max_tokens?, temperature?, stream? }
+//!   GET  /health, /v1/models, /v1/chat_template
+//!   POST /v1/completions       (stateless, single-shot)
+//!   POST /v1/chat/completions  (preemptible; body: {conversation, messages, ...})
 //!
 //! Usage:
-//!   preempt_server --model <dir> --tokenizer <path> [--device cuda|cpu] \
+//!   preempt_server --model <dir> --tokenizer <path> [--device cuda|cpu]
+//!                  [--gate-model <fork.onnx> --gate-tokenizer <tok.json>]
 //!                  [--host 0.0.0.0] [--port 8080]
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -26,8 +32,10 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use preempt::*;
-use serde::Deserialize;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
 
 const MODEL_ID: &str = "gemma-3-27b-it";
 
@@ -39,8 +47,12 @@ struct Config {
     model_dir: PathBuf,
     tokenizer: PathBuf,
     device: String,
+    /// Model size: "27b" (default) or "4b".
+    size: String,
     host: String,
     port: u16,
+    gate_model: String,
+    gate_tokenizer: String,
 }
 
 fn parse_args() -> Config {
@@ -49,32 +61,23 @@ fn parse_args() -> Config {
         model_dir: PathBuf::new(),
         tokenizer: PathBuf::new(),
         device: "cuda".into(),
+        size: "27b".into(),
         host: "0.0.0.0".into(),
         port: 8080,
+        gate_model: String::new(),
+        gate_tokenizer: String::new(),
     };
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--model" => {
-                cfg.model_dir = args[i + 1].clone().into();
-                i += 1;
-            }
-            "--tokenizer" => {
-                cfg.tokenizer = args[i + 1].clone().into();
-                i += 1;
-            }
-            "--device" => {
-                cfg.device = args[i + 1].clone();
-                i += 1;
-            }
-            "--host" => {
-                cfg.host = args[i + 1].clone();
-                i += 1;
-            }
-            "--port" => {
-                cfg.port = args[i + 1].parse().expect("invalid --port");
-                i += 1;
-            }
+            "--model" => { cfg.model_dir = args[i + 1].clone().into(); i += 1; }
+            "--tokenizer" => { cfg.tokenizer = args[i + 1].clone().into(); i += 1; }
+            "--device" => { cfg.device = args[i + 1].clone(); i += 1; }
+            "--size" => { cfg.size = args[i + 1].clone(); i += 1; }
+            "--host" => { cfg.host = args[i + 1].clone(); i += 1; }
+            "--port" => { cfg.port = args[i + 1].parse().expect("invalid --port"); i += 1; }
+            "--gate-model" => { cfg.gate_model = args[i + 1].clone(); i += 1; }
+            "--gate-tokenizer" => { cfg.gate_tokenizer = args[i + 1].clone(); i += 1; }
             other => panic!("unknown arg: {other}"),
         }
         i += 1;
@@ -94,9 +97,6 @@ struct ChatMessage {
     content: Content,
 }
 
-/// Message content: plain text, or an array of parts (text / image_url) for
-/// multimodal messages. The text-only Gemma backend consumes the text parts;
-/// image parts are accepted and ignored (no vision tower is loaded).
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Content {
@@ -119,7 +119,7 @@ impl Content {
 }
 
 #[derive(Deserialize)]
-#[allow(dead_code)] // image_url is accepted (multimodal API) but ignored by the text-only backend
+#[allow(dead_code)]
 struct ContentPart {
     #[serde(rename = "type")]
     kind: String,
@@ -137,13 +137,12 @@ struct ImageUrl {
 
 #[derive(Deserialize)]
 struct ChatRequest {
+    /// Conversation id; conversations are created on first use.
+    #[serde(default = "default_conversation")]
+    conversation: String,
     messages: Vec<ChatMessage>,
-    #[serde(default = "default_max_tokens")]
-    max_tokens: usize,
     #[serde(default = "default_temperature")]
     temperature: f32,
-    #[serde(default)]
-    stream: bool,
 }
 
 #[derive(Deserialize)]
@@ -157,6 +156,9 @@ struct CompletionRequest {
     stream: bool,
 }
 
+fn default_conversation() -> String {
+    "default".to_string()
+}
 fn default_max_tokens() -> usize {
     64
 }
@@ -165,17 +167,243 @@ fn default_temperature() -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-// app state
+// stream chunk (custom SSE protocol)
+// ---------------------------------------------------------------------------
+
+/// One streamed event: a token delta (`c` = content, `r` = reasoning), a new
+/// branch announcement (`new`), or a done marker (`done`), tagged with `b`.
+#[derive(Serialize, Clone)]
+struct Chunk {
+    b: u32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    c: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    r: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    new: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    done: bool,
+}
+
+// ---------------------------------------------------------------------------
+// chat engine
+// ---------------------------------------------------------------------------
+
+struct SessionState {
+    session: Session<GemmaBackend>,
+    control: Control,
+    branch: u32,
+    /// Number of `generated()` tokens already streamed (so injected tokens are
+    /// not re-streamed).
+    streamed: usize,
+    finished: bool,
+}
+
+struct Conversation {
+    stream: broadcast::Sender<Chunk>,
+    main: SessionState,
+    branches: Vec<SessionState>,
+}
+
+struct ChatEngine {
+    base: Arc<Mutex<GemmaBackend>>,
+    tokenizer: Arc<tokenizers::Tokenizer>,
+    gate: Arc<dyn Gate>,
+    convs: HashMap<String, Conversation>,
+    next_branch: u32,
+}
+
+fn session_config() -> SessionConfig {
+    SessionConfig {
+        // Generous budget; turns end at EOS (token 106), not this cap.
+        max_new_tokens: 4096,
+        temperature: 0.0,
+        seed: 0,
+    }
+}
+
+impl ChatEngine {
+    fn tokenize(&self, text: &str) -> Vec<u32> {
+        self.tokenizer
+            .encode(text, true)
+            .map(|e| e.get_ids().to_vec())
+            .unwrap_or_default()
+    }
+
+    fn detok(&self, ids: &[u32]) -> String {
+        self.tokenizer.decode(ids, true).unwrap_or_default()
+    }
+
+    /// Ensure a conversation exists, returning a fresh receiver to its stream.
+    fn ensure(&mut self, conv: String) -> broadcast::Receiver<Chunk> {
+        if !self.convs.contains_key(&conv) {
+            let (tx, _) = broadcast::channel(128);
+            let backend = self.base.lock().expect("base poisoned").fork();
+            // Empty prompt placeholder; the first message is injected below.
+            let session = Session::new(0, backend, vec![2], session_config()).with_eos(106);
+            self.convs.insert(
+                conv.clone(),
+                Conversation {
+                    stream: tx.clone(),
+                    main: SessionState {
+                        session,
+                        control: Control::new(),
+                        branch: 0,
+                        streamed: 0,
+                        finished: false,
+                    },
+                    branches: Vec::new(),
+                },
+            );
+        }
+        self.convs[&conv].stream.subscribe()
+    }
+
+    /// Handle a new user message: interrupt any running generation, consult the
+    /// gate (fold vs branch), and act.
+    fn handle_message(&mut self, conv: String, text: String) -> broadcast::Receiver<Chunk> {
+        let rx = self.ensure(conv.clone());
+        let tokens = self.tokenize(&text);
+
+        let conv_ref = self.convs.get_mut(&conv).unwrap();
+        // Preempt the running generation (cooperative: observed at the next
+        // layer boundary in `step`).
+        conv_ref.main.control.request_preempt(1);
+
+        // Ask the gate: fold (inject) or branch (fork a divergent path)?
+        let context = Context {
+            generated_tokens: conv_ref.main.session.generated().to_vec(),
+        };
+        let question = Deliberation {
+            prompt: format!(
+                "New message arrived mid-generation: \"{}\". Should the agent \
+                 fold this into its current path, or fork a divergent branch?",
+                text
+            ),
+            inject: None,
+        };
+        let decision = self.gate.decide(&question, &context);
+
+        if matches!(decision.action, Action::Branch) {
+            // Fork the pre-interrupt state: the branch continues WITHOUT the new
+            // message, exploring the "what if we didn't fold" path.
+            let branch_id = self.next_branch;
+            self.next_branch += 1;
+            let fork_len = conv_ref.main.session.generated().len();
+            let branch_session = conv_ref.main.session.fork(branch_id as u64);
+            let _ = conv_ref
+                .stream
+                .send(Chunk { b: branch_id, c: String::new(), r: String::new(), new: true, done: false });
+            conv_ref.branches.push(SessionState {
+                session: branch_session,
+                control: Control::new(),
+                branch: branch_id,
+                streamed: fork_len,
+                finished: false,
+            });
+        }
+
+        // Fold the new message into the current path regardless.
+        conv_ref.main.session.inject(&tokens);
+        conv_ref.main.session.resume();
+        // Skip the injected tokens when streaming.
+        conv_ref.main.streamed = conv_ref.main.session.generated().len();
+
+        rx
+    }
+
+    /// Advance every live session one step (one layer / embed / sample),
+    /// streaming new tokens.
+    fn step_all(&mut self) {
+        for conv in self.convs.values_mut() {
+            let tx = conv.stream.clone();
+            step_session(&mut conv.main, &tx, &self.tokenizer);
+            for b in conv.branches.iter_mut() {
+                step_session(b, &tx, &self.tokenizer);
+            }
+        }
+    }
+}
+
+fn step_session(st: &mut SessionState, tx: &broadcast::Sender<Chunk>, tok: &tokenizers::Tokenizer) {
+    if st.finished {
+        return;
+    }
+    match st.session.run(&st.control, TimeBudget::none()) {
+        Yield::Token { id } => {
+            let text = tok.decode(&[id], true).unwrap_or_default();
+            let _ = tx.send(Chunk {
+                b: st.branch,
+                c: text,
+                r: String::new(),
+                new: false,
+                done: false,
+            });
+            st.streamed = st.session.generated().len();
+        }
+        Yield::Finished => {
+            st.finished = true;
+            let _ = tx.send(Chunk {
+                b: st.branch,
+                c: String::new(),
+                r: String::new(),
+                new: false,
+                done: true,
+            });
+        }
+        Yield::Preempted => {
+            // The interrupt was applied in `handle_message` (inject/fork); just
+            // clear the flag and continue.
+            st.control.clear();
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gate loading
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "ort")]
+fn load_gate(cfg: &Config, tok: Arc<tokenizers::Tokenizer>) -> Arc<dyn Gate> {
+    if !cfg.gate_model.is_empty() && !cfg.gate_tokenizer.is_empty() {
+        let tok2 = tok.clone();
+        match OrtGate::from_files(&cfg.gate_model, &cfg.gate_tokenizer) {
+            Ok(gate) => {
+                eprintln!("using OrtGate: {}", cfg.gate_model);
+                return Arc::new(gate.with_renderer(Arc::new(move |ctx: &Context| {
+                    tok2.decode(&ctx.generated_tokens, true).unwrap_or_default()
+                })));
+            }
+            Err(e) => eprintln!("failed to load OrtGate ({e}); falling back to StubGate"),
+        }
+    }
+    eprintln!("using StubGate (keyword heuristic)");
+    Arc::new(StubGate::new())
+}
+
+#[cfg(not(feature = "ort"))]
+fn load_gate(_cfg: &Config, _tok: Arc<tokenizers::Tokenizer>) -> Arc<dyn Gate> {
+    Arc::new(StubGate::new())
+}
+
+// ---------------------------------------------------------------------------
+// app state + handlers
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct AppState {
-    base: Arc<Mutex<GemmaBackend>>,
+    engine: Arc<Mutex<ChatEngine>>,
     tokenizer: Arc<tokenizers::Tokenizer>,
+    model_dir: PathBuf,
+    device: String,
 }
 
 fn load_backend(cfg: &Config) -> GemmaBackend {
-    let gemma = GemmaConfig::gemma3_27b();
+    let gemma = match cfg.size.as_str() {
+        "4b" => GemmaConfig::gemma3_4b(),
+        _ => GemmaConfig::gemma3_27b(),
+    };
     match cfg.device.as_str() {
         #[cfg(feature = "cuda")]
         "cuda" => GemmaBackend::from_safetensors_cuda(&cfg.model_dir, gemma, 0)
@@ -184,87 +412,6 @@ fn load_backend(cfg: &Config) -> GemmaBackend {
             .expect("failed to load model on CPU"),
     }
 }
-
-// ---------------------------------------------------------------------------
-// tokenization
-// ---------------------------------------------------------------------------
-
-/// Apply Gemma 3's chat template (assistant -> model role) and return token ids.
-fn chat_ids(tok: &tokenizers::Tokenizer, messages: &[ChatMessage]) -> Vec<u32> {
-    let bos = tok.token_to_id("<bos>").unwrap_or(2);
-    let sot = tok.token_to_id("<start_of_turn>").unwrap_or(105);
-    let eot = tok.token_to_id("<end_of_turn>").unwrap_or(106);
-
-    let enc = |s: &str| -> Vec<u32> {
-        tok.encode(s, false)
-            .map(|e| e.get_ids().to_vec())
-            .unwrap_or_default()
-    };
-
-    let mut ids = vec![bos];
-    for m in messages {
-        let role = if m.role == "assistant" { "model" } else { m.role.as_str() };
-        ids.push(sot);
-        ids.extend(enc(&format!("{role}\n")));
-        ids.extend(enc(m.content.text().trim()));
-        ids.push(eot);
-    }
-    // generation prompt
-    ids.push(sot);
-    ids.extend(enc("model\n"));
-    ids
-}
-
-// ---------------------------------------------------------------------------
-// generation core (synchronous; runs inside spawn_blocking)
-// ---------------------------------------------------------------------------
-
-struct GenOut {
-    text: String,
-}
-
-/// Fork the base backend and run a preemptible decode; `on_token` fires for each
-/// sampled token (for streaming).
-fn generate(
-    state: &AppState,
-    ids: Vec<u32>,
-    max_tokens: usize,
-    temperature: f32,
-    mut on_token: impl FnMut(u32),
-) -> GenOut {
-    let backend = state.base.lock().expect("base backend poisoned").fork();
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0);
-    let mut session = Session::new(
-        0,
-        backend,
-        ids,
-        SessionConfig {
-            max_new_tokens: max_tokens,
-            temperature,
-            seed,
-        },
-    )
-    .with_eos(106);
-
-    loop {
-        match session.step() {
-            Yield::Token { id } => on_token(id),
-            Yield::Finished => break,
-            _ => {}
-        }
-    }
-
-    let tokens = session.generated().to_vec();
-    let text = state.tokenizer.decode(&tokens, true).unwrap_or_default();
-    GenOut { text }
-}
-
-// ---------------------------------------------------------------------------
-// handlers
-// ---------------------------------------------------------------------------
 
 async fn health() -> &'static str {
     "ok"
@@ -277,7 +424,6 @@ async fn list_models() -> impl IntoResponse {
     }))
 }
 
-/// Gemma 3 chat template (Jinja), from the model's `chat_template.json`.
 const GEMMA_CHAT_TEMPLATE: &str = r#"{{ bos_token }}
 {%- if messages[0]['role'] == 'system' -%}
     {%- set first_user_prefix = messages[0]['content'] + '\n\n' -%}
@@ -304,24 +450,44 @@ async fn chat_template() -> impl IntoResponse {
     }))
 }
 
-fn chunk_json(content: &str) -> String {
-    serde_json::json!({
-        "id": "preempt",
-        "object": "chat.completion.chunk",
-        "model": MODEL_ID,
-        "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}],
-    })
-    .to_string()
-}
+// Preemptible chat: the last user message is sent to the conversation's session
+// (interrupting any running generation); the response streams SSE chunks.
+async fn chat_completions(
+    State(state): State<AppState>,
+    Json(req): Json<ChatRequest>,
+) -> impl IntoResponse {
+    let text = req
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.text())
+        .unwrap_or_default();
 
-fn done_json() -> String {
-    serde_json::json!({
-        "id": "preempt",
-        "object": "chat.completion.chunk",
-        "model": MODEL_ID,
-        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-    })
-    .to_string()
+    let rx = {
+        let mut engine = state.engine.lock().expect("engine poisoned");
+        engine.handle_message(req.conversation.clone(), text)
+    };
+
+    // Stream until the main branch (b == 0) finishes; branches stream in
+    // parallel, tagged with their branch id.
+    let mut main_done = false;
+    let stream = BroadcastStream::new(rx).map_while(move |item| {
+        if main_done {
+            return None;
+        }
+        let chunk = match item {
+            Ok(c) => c,
+            Err(_) => return None,
+        };
+        let payload = serde_json::to_string(&chunk).unwrap_or_default();
+        if chunk.b == 0 && chunk.done {
+            main_done = true;
+        }
+        Some(Ok::<Event, std::convert::Infallible>(Event::default().data(payload)))
+    });
+
+    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
 }
 
 async fn completions(
@@ -338,78 +504,61 @@ async fn completions(
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, axum::Error>>();
         let state2 = state.clone();
         tokio::task::spawn_blocking(move || {
-            generate(&state2, ids, req.max_tokens, req.temperature, |id| {
-                let text = state2.tokenizer.decode(&[id], true).unwrap_or_default();
-                let _ = tx.send(Ok(Event::default().data(chunk_json(&text))));
-            });
-            let _ = tx.send(Ok(Event::default().data(done_json())));
-            let _ = tx.send(Ok(Event::default().data("[DONE]")));
+            let backend = state2.engine.lock().unwrap().base.lock().unwrap().fork();
+            let mut session = Session::new(0, backend, ids, session_config()).with_eos(106);
+            loop {
+                match session.step() {
+                    Yield::Token { id } => {
+                        let text = state2.tokenizer.decode(&[id], true).unwrap_or_default();
+                        let _ = tx.send(Ok(Event::default().data(chunk_json(&text))));
+                    }
+                    Yield::Finished => {
+                        let _ = tx.send(Ok(Event::default().data("[DONE]")));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
         });
-        Sse::new(UnboundedReceiverStream::new(rx))
+        Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
             .keep_alive(KeepAlive::default())
             .into_response()
     } else {
         let state2 = state.clone();
-        let out = tokio::task::spawn_blocking(move || {
-            generate(&state2, ids, req.max_tokens, req.temperature, |_| {})
+        let text = tokio::task::spawn_blocking(move || {
+            let backend = state2.engine.lock().unwrap().base.lock().unwrap().fork();
+            let mut session = Session::new(0, backend, ids, session_config()).with_eos(106);
+            loop {
+                match session.step() {
+                    Yield::Finished => break,
+                    _ => {}
+                }
+            }
+            state2.tokenizer.decode(session.generated(), true).unwrap_or_default()
         })
         .await
-        .unwrap_or_else(|_| GenOut { text: String::new() });
+        .unwrap_or_default();
         (
             StatusCode::OK,
             Json(serde_json::json!({
                 "id": "preempt",
                 "object": "text_completion",
                 "model": MODEL_ID,
-                "choices": [{"index": 0, "text": out.text, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
             })),
         )
             .into_response()
     }
 }
 
-async fn chat_completions(
-    State(state): State<AppState>,
-    Json(req): Json<ChatRequest>,
-) -> impl IntoResponse {
-    let ids = chat_ids(&state.tokenizer, &req.messages);
-
-    if req.stream {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, axum::Error>>();
-        let state2 = state.clone();
-        tokio::task::spawn_blocking(move || {
-            generate(&state2, ids, req.max_tokens, req.temperature, |id| {
-                let text = state2.tokenizer.decode(&[id], true).unwrap_or_default();
-                let _ = tx.send(Ok(Event::default().data(chunk_json(&text))));
-            });
-            let _ = tx.send(Ok(Event::default().data(done_json())));
-            let _ = tx.send(Ok(Event::default().data("[DONE]")));
-        });
-        Sse::new(UnboundedReceiverStream::new(rx))
-            .keep_alive(KeepAlive::default())
-            .into_response()
-    } else {
-        let state2 = state.clone();
-        let out = tokio::task::spawn_blocking(move || {
-            generate(&state2, ids, req.max_tokens, req.temperature, |_| {})
-        })
-        .await
-        .unwrap_or_else(|_| GenOut { text: String::new() });
-        (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "id": "preempt",
-                "object": "chat.completion",
-                "model": MODEL_ID,
-                "choices": [{
-                    "index": 0,
-                    "message": {"role": "assistant", "content": out.text},
-                    "finish_reason": "stop",
-                }],
-            })),
-        )
-            .into_response()
-    }
+fn chunk_json(content: &str) -> String {
+    serde_json::json!({
+        "id": "preempt",
+        "object": "chat.completion.chunk",
+        "model": MODEL_ID,
+        "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}],
+    })
+    .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -423,9 +572,34 @@ async fn main() {
     let backend = load_backend(&cfg);
     let tokenizer = tokenizers::Tokenizer::from_file(&cfg.tokenizer)
         .expect("failed to load tokenizer");
-    let state = AppState {
+    let tok = Arc::new(tokenizer);
+    let gate = load_gate(&cfg, tok.clone());
+
+    let engine = Arc::new(Mutex::new(ChatEngine {
         base: Arc::new(Mutex::new(backend)),
-        tokenizer: Arc::new(tokenizer),
+        tokenizer: tok.clone(),
+        gate,
+        convs: HashMap::new(),
+        next_branch: 1,
+    }));
+
+    // Background engine: step sessions continuously (cooperative scheduling).
+    let engine2 = engine.clone();
+    tokio::spawn(async move {
+        loop {
+            {
+                let mut e = engine2.lock().unwrap();
+                e.step_all();
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+
+    let state = AppState {
+        engine,
+        tokenizer: tok,
+        model_dir: cfg.model_dir.clone(),
+        device: cfg.device.clone(),
     };
 
     let app = Router::new()

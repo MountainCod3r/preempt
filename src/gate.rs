@@ -68,12 +68,13 @@ impl Decision {
     }
 }
 
-/// A decision gate. Object-safe so the scheduler can hold an `Arc<dyn Gate>`.
+/// A decision gate. Object-safe and thread-safe so the scheduler (and the
+/// serving layer) can hold an `Arc<dyn Gate>` across threads.
 ///
 /// A real gate may be synchronous (in-process classifier) or asynchronous
 /// (driven as its own preemptible session — future work); the synchronous
 /// shape is the smallest useful seam.
-pub trait Gate {
+pub trait Gate: Send + Sync {
     fn decide(&self, question: &Deliberation, context: &Context) -> Decision;
 }
 

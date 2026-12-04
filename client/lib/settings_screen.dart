@@ -16,6 +16,7 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _server;
+  late final TextEditingController _vllm;
   late final TextEditingController _model;
   late final TextEditingController _brave;
 
@@ -23,6 +24,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void initState() {
     super.initState();
     _server = TextEditingController(text: widget.settings.serverUrl);
+    _vllm = TextEditingController(text: widget.settings.vllmUrl);
     _model = TextEditingController(text: widget.settings.model);
     _brave = TextEditingController(text: widget.settings.braveApiKey);
   }
@@ -30,6 +32,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void dispose() {
     _server.dispose();
+    _vllm.dispose();
     _model.dispose();
     _brave.dispose();
     super.dispose();
@@ -38,6 +41,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _save() async {
     final updated = Settings(
       serverUrl: _server.text.trim(),
+      vllmUrl: _vllm.text.trim(),
       model: _model.text.trim(),
       braveApiKey: _brave.text.trim(),
       chatTemplate: widget.settings.chatTemplate,
@@ -56,8 +60,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
           TextField(
             controller: _server,
             decoration: const InputDecoration(
-              labelText: 'Server URL',
-              helperText: 'Base URL of the preempt server (includes /v1)',
+              labelText: 'Preempt server URL',
+              helperText: 'The preemptible runtime (includes /v1)',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _vllm,
+            decoration: const InputDecoration(
+              labelText: 'vLLM baseline URL',
+              helperText: 'The "normal" vLLM server for side-by-side (includes /v1)',
               border: OutlineInputBorder(),
             ),
           ),
