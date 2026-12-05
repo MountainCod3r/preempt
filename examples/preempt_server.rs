@@ -23,9 +23,9 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
@@ -167,6 +167,12 @@ struct CompletionRequest {
     stream: bool,
 }
 
+/// A control operation on a conversation: `pause`, `resume`, or `abort`.
+#[derive(Deserialize)]
+struct ConversationControl {
+    action: String,
+}
+
 fn default_conversation() -> String {
     "default".to_string()
 }
@@ -223,6 +229,29 @@ struct Conversation {
     /// The seq length at the start of the current response (the turn boundary),
     /// used as the truncation target for `abandon`.
     response_start: usize,
+    /// When the last client stopped listening mid-generation, if any (used to
+    /// abandon a generation whose client disconnected).
+    no_listeners_since: Option<Instant>,
+    /// True while the generation is parked (pause); `step_all` skips it.
+    paused: bool,
+}
+
+/// How long a generation keeps running after its last client disconnects before
+/// it is abandoned. Gives a quick "stop then steer" a chance to still hit the
+/// fold/branch/abandon gate instead of being rolled back first.
+const DISCONNECT_GRACE: Duration = Duration::from_millis(500);
+
+impl Conversation {
+    /// Abandon the current generation: roll back to the turn boundary and free
+    /// the abandoned response's KV cache. The conversation stays alive for the
+    /// next message.
+    fn abandon(&mut self) {
+        self.main.session.truncate_to(self.response_start);
+        self.main.finished = true;
+        self.branches.clear();
+        self.generating = false;
+        self.no_listeners_since = None;
+    }
 }
 
 struct ChatEngine {
@@ -292,6 +321,8 @@ impl ChatEngine {
                     branches: Vec::new(),
                     generating: false,
                     response_start: 1, // the initial prompt (BOS) is one token
+                    no_listeners_since: None,
+                    paused: false,
                 },
             );
         }
@@ -372,6 +403,9 @@ impl ChatEngine {
         // Fold the new message into the current path regardless.
         conv_ref.main.session.inject(&tokens);
         conv_ref.main.session.resume();
+        conv_ref.main.finished = false;
+        conv_ref.paused = false;
+        conv_ref.no_listeners_since = None;
         conv_ref.response_start = conv_ref.main.session.tokens().len();
         conv_ref.generating = true;
 
@@ -379,9 +413,32 @@ impl ChatEngine {
     }
 
     /// Advance every live session one step (one layer / embed / sample),
-    /// streaming new tokens.
+    /// streaming new tokens. Skips paused conversations and abandons a
+    /// generation whose client disconnected.
     fn step_all(&mut self) {
         for conv in self.convs.values_mut() {
+            if conv.paused {
+                continue;
+            }
+
+            // Abandon on disconnect: a generation with no client listening for
+            // a grace period is rolled back to the turn boundary and freed.
+            if conv.generating && conv.stream.receiver_count() == 0 {
+                match conv.no_listeners_since {
+                    None => {
+                        conv.no_listeners_since = Some(Instant::now());
+                        continue;
+                    }
+                    Some(t) if t.elapsed() < DISCONNECT_GRACE => continue,
+                    Some(_) => {
+                        conv.abandon();
+                        continue;
+                    }
+                }
+            } else {
+                conv.no_listeners_since = None;
+            }
+
             let tx = conv.stream.clone();
             if step_session(&mut conv.main, &tx, &self.tokenizer) {
                 conv.generating = false;
@@ -521,6 +578,34 @@ async fn chat_template() -> impl IntoResponse {
         "model": MODEL_ID,
         "template": GEMMA_CHAT_TEMPLATE,
     }))
+}
+
+// Pause / resume / abort a conversation's generation. Lets a client (e.g. the
+// OpenCode plugin) map stop/steer onto the runtime's preemption primitives
+// without holding an in-flight HTTP stream.
+async fn conversation_control(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ConversationControl>,
+) -> impl IntoResponse {
+    let mut engine = state.engine.lock().expect("engine poisoned");
+    let Some(conv) = engine.convs.get_mut(&id) else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "no such conversation"})))
+            .into_response();
+    };
+    match req.action.as_str() {
+        "pause" => conv.paused = true,
+        "resume" => conv.paused = false,
+        "abort" => conv.abandon(),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "unknown action"})),
+            )
+                .into_response();
+        }
+    }
+    Json(serde_json::json!({"conversation": id, "ok": true})).into_response()
 }
 
 // Preemptible chat: the last user message is sent to the conversation's session
@@ -746,6 +831,7 @@ async fn main() {
         .route("/v1/chat_template", get(chat_template))
         .route("/v1/completions", post(completions))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/conversations/:id/control", post(conversation_control))
         .with_state(state);
 
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse().expect("bad addr");

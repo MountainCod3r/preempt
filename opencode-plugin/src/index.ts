@@ -30,7 +30,6 @@ export default Plugin.define({
   async setup(ctx) {
     const baseURL =
       (ctx.options.baseURL as string | undefined) ??
-      process.env.PREEMPT_URL ??
       "http://127.0.0.1:8200/v1"
 
     const providerID = Provider.ID.make("preempt")
