@@ -13,9 +13,10 @@ session to one persistent Preempt conversation.
 
 - [x] Provider registration + per-session conversation mapping.
 - [x] Standard OpenAI-compatible SSE from the server.
-- [ ] Disconnect → abandon (stop frees the KV cache instead of keeping it warm).
-- [ ] Explicit pause/resume of a parked generation.
+- [x] Disconnect → abandon (stop frees the KV cache after a grace period).
+- [x] Explicit pause / resume / abort via `POST /v1/conversations/:id/control`.
 - [ ] Branch surfaced as an OpenCode session fork (`session.hook("fork")`).
+- [ ] Full message history (system prompt + tool context), not just the last turn.
 
 ## Setup
 
@@ -47,7 +48,16 @@ session to one persistent Preempt conversation.
 | session ID (header `x-conversation-id`) | persistent `conversation` (KV cache survives turns) |
 | new message mid-generation | `handle_message` interrupts → gate → fold / branch / abandon |
 | `delivery: "steer"` / `"queue"` (prompt hook) | fold (inject) / branch (fork) |
-| stop (Esc) | *(future)* abandon / pause |
+| stop (Esc) → disconnect | abandon (grace period) |
+| `POST /v1/conversations/:id/control` | pause / resume / abort |
+
+## Known limitations
+
+- **Delta-only today.** `preempt-server` keeps the KV cache across turns, so it
+  only needs each request's *new* user message. But OpenCode sends the full
+  history every request, and the server currently just takes the last user turn.
+  The **system prompt and tool results are dropped** — the next step is to fold
+  the system prompt into the first turn and reconcile the delta vs full history.
 
 ## Notes
 
