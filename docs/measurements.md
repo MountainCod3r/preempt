@@ -123,6 +123,11 @@ bf16 — on the NVIDIA GB10 (Grace-Blackwell, 128 GB unified memory, compute
 capability 12.1, CUDA 13.0). This is the number the whole design exists for: the
 per-layer preemption bound of a real 27B model on real GPU hardware.
 
+> **Serving note:** the deployed server now runs Gemma 3 **4B** (`gemma3_4b()`) so
+> the preemptible runtime and the vLLM baseline fit side-by-side in 128 GB. This
+> section's 27B timings remain the documented per-layer bound of a full-size
+> model; the 4B layer time is proportionally smaller.
+
 A warm-up pass runs before timing: the first bf16 kernel invocation JIT-compiles
 the PTX for sm_121, a one-time ~7 s cost that would otherwise dominate `max`.
 

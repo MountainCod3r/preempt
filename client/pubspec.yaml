@@ -1,5 +1,5 @@
 name: preempt_chat
-description: "A new Flutter project."
+description: "Chat client for the Preempt preemptible LLM runtime, with a vLLM side-by-side baseline."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev

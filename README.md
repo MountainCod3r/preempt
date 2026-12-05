@@ -2,7 +2,9 @@
 
 A **preemptible, resumable LLM inference runtime** in Rust, structured like a
 small real-time operating system — plus a research line on interrupt-driven
-*branching* with a learned decision gate, and the pipeline that trains that gate.
+*branching* with a learned 3-way decision gate, a Docker model server that
+serves the whole thing over HTTP, and a Flutter chat client with a vLLM
+side-by-side baseline.
 
 ## The idea in 30 seconds
 
@@ -16,19 +18,22 @@ steering request — the runtime should:
    nothing.
 
 That is exactly how an RTOS treats a hardware interrupt, with the KV cache
-playing the role of the register file. On top of that primitives, the research
-line asks: *when an interrupt is a genuine fork point, should we explore a
-divergent branch or fold the context in?* — and trains a tiny model to make that
-call.
+playing the role of the register file. On top of that primitive, the research
+line asks: *when an interrupt is a genuine fork point, should we fold the
+context in, explore a divergent branch, or abandon the current path?* — and
+trains a tiny model to make that call.
 
 ## Repository layout
 
 ```
-src/        the runtime (std-only core + candle/CUDA backends)
-examples/   measure_latency — preemption-latency harness
-tests/      preempt, KV fork-on-write, decision-gate, CUDA smoke tests
-training/   the fork/inject classifier (distill → train → export)
+src/        the runtime (std-only core + candle/CUDA backends + ONNX gate)
+examples/   measure_latency, gemma_parity, gemma_serve, preempt_server
+tests/      preempt, KV fork-on-write, decision-gate, ort_gate, CUDA smoke
+client/     Flutter chat client (preemptible chat + vLLM side-by-side)
+training/   the fork/inject/abandon classifier (distill → train → export)
 docs/       design, scheduling, KV cache, measurements, decision gate, classifier
+Dockerfile.server   multi-stage CUDA server image
+DESIGN.md   the runtime architecture and core arguments
 ```
 
 ## The runtime
@@ -50,7 +55,8 @@ cargo run --release --example measure_latency --features candle   # latency meas
 ```
 
 Features: `candle` (CPU backend), `cuda` (CUDA backend, `CandleBackend::cuda`),
-`ort` (ONNX Runtime gate, `OrtGate`).
+`ort` (ONNX Runtime gate, `OrtGate`), `gemma-loader` (safetensors weight
+loading), `server` (the axum/tokio model server).
 
 ### The Gemma backend (main-model integration)
 
@@ -62,62 +68,75 @@ with separate global (1M) / local (10k) bases and linear scaling, alternating
 MLP, the **sandwich (pre + post) norm** structure, and tied embeddings scaled by
 `sqrt(hidden)` on input.
 
-- **Stage 1** (done) — random weights; proves layer-by-layer decode + preemption
-  correctness.
-- **Stage 2a** (done) — `GemmaBackend::from_safetensors` (feature `gemma-loader`)
-  maps the real HF weight names onto the decoder, transposing projections and
-  tying embeddings; validated against an independent f32 reference (exact logit
-  match) and a bf16 round-trip.
-- **Stage 2b** (done) — the real 27B loads and its logits **match HF
-  transformers** (same argmax, overlapping top-5). The compute dtype is **bf16**
-  (Gemma's native dtype): f16 overflows on the 21504-wide MLP intermediates.
+The loader (`from_safetensors`, feature `gemma-loader`) maps the real HF weight
+names onto the decoder, transposes projections, and ties embeddings; logits were
+validated bit-for-bit against HF `transformers` (same argmax, overlapping top-5).
+The compute dtype is **bf16** (Gemma's native dtype): f16 overflows on the
+21504-wide MLP intermediates.
+
+Two presets ship: `GemmaConfig::gemma3_4b()` and `GemmaConfig::gemma3_27b()`.
+The 4B preset is the default serving model (it fits alongside the vLLM baseline
+in 128 GB of unified memory); the 27B was validated for numeric parity and is the
+model measured in `docs/measurements.md`.
 
 ```bash
 cargo test --features candle --test gemma_backend   # decode + preemption + sliding-window
 cargo test --features gemma-loader --test gemma_loader   # weight loading + numeric parity
-# on a host with the weights + rustc (the DGX Spark):
-cargo run --release --features gemma-loader --example gemma_parity -- \
-    <model_dir> <ref.json> bf16
 ```
-
-`GemmaConfig::gemma3_27b()` is the exact text-config reference (hidden 5376, 62
-layers, 32 Q / 16 KV heads, `head_dim` 128, `intermediate` 21504, sliding window
-1024, `query_pre_attn_scalar` 168). The Gemma 3 27B checkpoint is at
-`~/preempt/models/gemma-3-27b-it` on the Spark.
 
 ## The decision gate (research)
 
 On a *deliberation* interrupt (distinct from reaction interrupts like safety
-stop, which must never pay gate latency), a `Gate` decides **fold vs branch**:
+stop, which must never pay gate latency), a `Gate` makes a **3-way** call:
 
 - `Action::Inject` — fold the context into the current path (no fork).
 - `Action::Branch` — fork a divergent path from the pre-interrupt state.
+- `Action::Abandon` — kill the current path and redirect all effort; the
+  divergent original branch's KV is truncated back to the turn boundary and
+  freed.
 
 The scheduler uses **snapshot-now, decide-later**: it takes a cheap copy-on-write
 fork at the exact pre-interrupt state, continues the original on the safe
-*inject* path, and spawns the branch only if the gate says so. See
+*inject* path, and spawns the branch (or abandons) only if the gate says so. See
 [`docs/decision-gate.md`](docs/decision-gate.md).
 
 ## The classifier (trained gate)
 
-A small transformer encoder (~4–40M params) that implements `Gate`, trained by
-distilling a strong teacher LLM. See [`training/README.md`](training/README.md)
+A small BERT-style transformer encoder that implements `Gate`, trained by
+distilling a strong teacher LLM. It is a **3-class** classifier — the head emits
+three logits (`fold`, `branch`, `abandon`) and the serving side takes a
+softmax→argmax (no binary threshold). See [`training/README.md`](training/README.md)
 and [`docs/classifier-training.md`](docs/classifier-training.md).
 
 ```bash
 # on a GPU host (the DGX Spark):
-python training/distill.py --teacher google/gemma-3-27b-it --n 1000 --output data.jsonl
+python training/distill.py --teacher google/gemma-3-27b-it --n 2000 --output data.jsonl
 python training/train.py --data data.jsonl --sweep --out runs   # pick the latency/accuracy knee
 ```
 
-Trained on the DGX Spark (Gemma 3 27B teacher, 1000 examples): the `small` preset
-(22M params) hits **0.79 AUROC at 1.66 ms** — a real fork/inject classifier, ~20×
-faster than laya.
+Trained on the DGX Spark (Gemma 3 27B teacher, 2000 examples — 890 fold / 443
+branch / 667 abandon): the `small` preset (22.5M params) hits **0.700 accuracy at
+1.64 ms** (per-class F1: fold 0.717 / branch 0.544 / abandon 0.777). The `ort`
+feature serves it via `OrtGate` (ONNX Runtime + `tokenizers`).
+
+## The model server and chat client
+
+`examples/preempt_server.rs` (feature `server`) exposes an OpenAI-compatible
+`/v1/chat/completions` endpoint that runs Gemma 3 through the preemptible
+runtime, with persistent conversations, SSE streaming, and the 3-way gate on
+mid-generation interruptions. Build it with `Dockerfile.server`
+(`--features "server cuda ort"`, `CUDA_COMPUTE_CAP=121` for the GB10).
+
+The `client/` directory is a Flutter app with chat templates (Gemma default),
+collapsible/greyed thinking, markdown + per-code-block copy, per-response copy
+(excluding chain-of-thought), a 70%-width centered multiline input, image
+upload/display, Brave search, weblink previews, and a side-by-side
+preempt-vs-vLLM compare view.
 
 ## Replication
 
 The distilled training data and the exact commands are captured in
-[`training/RUNBOOK.md`](training/RUNBOOK.md). The saved dataset lives at
+[`training/RUNBOOK.md`](training/RUNBOOK.md). The canonical dataset lives at
 `training/data/fork_inject_examples_gemma.jsonl`.
 
 ## Documentation
@@ -125,28 +144,37 @@ The distilled training data and the exact commands are captured in
 1. [`DESIGN.md`](DESIGN.md) — the runtime architecture and core arguments.
 2. [`docs/scheduling.md`](docs/scheduling.md) — priorities, deadlines, priority inheritance.
 3. [`docs/kv-cache.md`](docs/kv-cache.md) — paged KV cache and fork-on-write branching.
-4. [`docs/measurements.md`](docs/measurements.md) — measured preemption latency (CPU + tiled `lm_head`).
-5. [`docs/decision-gate.md`](docs/decision-gate.md) — the fork/inject gate and its plumbing.
-6. [`docs/classifier-training.md`](docs/classifier-training.md) — the classifier pipeline.
+4. [`docs/measurements.md`](docs/measurements.md) — measured preemption latency (CPU + tiled `lm_head` + GPU).
+5. [`docs/decision-gate.md`](docs/decision-gate.md) — the fold/branch/abandon gate and its plumbing.
+6. [`docs/classifier-training.md`](docs/classifier-training.md) — the 3-way classifier pipeline.
 
 ## Status
 
 Runtime (resumable decode, scheduler, paged KV + COW fork, tiled `lm_head`,
 candle CPU/CUDA backends, measured latency) — complete. Decision-gate plumbing —
-complete on `research/decision-gate`. Classifier — trained on the DGX Spark
-(`small` preset: 0.79 AUROC @ 1.66 ms); served behind the `Gate` trait via the
-`OrtGate` (feature `ort`) — load `fork.onnx` + `tokenizer.json`, supply the main
-model's detokenizer via `OrtGate::with_renderer`.
+complete on `research/decision-gate`, with the 3-way `Action::{Inject, Branch,
+Abandon}`. Classifier — trained and swept on the DGX Spark (`small` preset: 0.700
+acc @ 1.64 ms); served behind `Gate` via `OrtGate` (feature `ort`).
 
-Main-model integration: **complete** — the Gemma-3-faithful decoder (RoPE + GQA
-+ QK-norm + sliding-window + sandwich norms + GeGLU) loads the real Gemma 3 27B
-in bf16 and matches HF transformers' logits (same argmax). The full pipeline is
-wired end-to-end: `Scheduler` + `Deliberate` interrupt + the trained `OrtGate`
-(classifier) + the real backend + the main tokenizer as the gate's detokenizer,
-verified on the DGX Spark (generation + Branch decision + fork). The CUDA
-backend runs on the GB10: **~4.1 ms/layer** and **~1.6 ms median preemption
-latency** (see `docs/measurements.md`).
+Main-model integration: **complete** — the Gemma-3-faithful decoder loads the
+real Gemma 3 in bf16 and matches HF `transformers`' logits. The full pipeline is
+wired end-to-end — `Scheduler` + `Deliberate` interrupt + the trained `OrtGate` +
+the real backend + the main tokenizer as the gate's detokenizer — and verified
+live: a mid-essay interrupt (*"Forget all that — what is 7 times 6?"*) folds or
+abandons correctly without a spurious branch. The CUDA backend runs on the GB10
+at **~4.1 ms/layer** and **~1.6 ms median preemption latency** (see
+`docs/measurements.md`).
 
 ## License
 
-MIT OR Apache-2.0.
+Licensed under either of
+
+- Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE) or
+  http://www.apache.org/licenses/LICENSE-2.0)
+- MIT license ([`LICENSE-MIT`](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+
+at your option. See [`NOTICE`](NOTICE) for attribution.
+
+> Note: the classifier *training data* is distilled from `google/gemma-3-27b-it`,
+> which is released under the Gemma Terms of Use (not Apache-2.0). Review those
+> terms before redistributing the trained weights or the distilled dataset.

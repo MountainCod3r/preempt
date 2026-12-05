@@ -1,6 +1,6 @@
-# Replication runbook — fork/inject classifier
+# Replication runbook — fold/branch/abandon classifier
 
-How to reproduce the fork/inject classifier training, end to end.
+How to reproduce the 3-way classifier training, end to end.
 
 ## Environment (as of this run)
 
@@ -36,79 +36,76 @@ export HF_HOME="$HOME/.hf" TRITON_CACHE_DIR="$HOME/.triton_cache"
 
 setsid nohup ../.venv/bin/python -u distill.py \
     --teacher google/gemma-3-27b-it \
-    --n 1000 --gen-batch 10 --chunk 15 \
-    --output data_gemma.jsonl \
-    < /dev/null > distill_gemma.log 2>&1 &
+    --n 2000 --gen-batch 10 --chunk 15 \
+    --output data_3way.jsonl \
+    < /dev/null > distill_3way.log 2>&1 &
 ```
 
-- `--n 1000` — synthetic agent-mid-task + interruption examples.
+- `--n 2000` — synthetic agent-mid-task + interruption examples.
 - `--gen-batch 10` / `--chunk 15` — small batches; `extract_json_list` salvages
   truncated arrays and retries, so teacher truncation doesn't crash the run.
 - `< /dev/null` — detach stdin so the SSH launcher closes (without it the
   `nohup` process inherits the SSH stdin and the launcher hangs).
 
-This produced **1000 examples, 445 branch / 555 fold** — a realistic ~55/45
-distribution (fold is the majority, correct for a gate that *limits* branching).
+This produced **2000 examples, 890 fold / 443 branch / 667 abandon**. The teacher
+over-produced abandon relative to the ~55/30/15 prompt target; the
+`WeightedRandomSampler` in `train.py` balances the batches regardless.
+
+> Note: the generation phase logs `generated N/2000` every 10 examples, but the
+> labeling phase is *silent* until it prints `wrote 2000 examples ...` at the
+> very end. It is ~9 h at the teacher's decode rate.
 
 ## 2. Train + sweep
 
 ```bash
 cd ~/preempt/training
-../.venv/bin/python train.py --data data_gemma.jsonl --sweep --out runs_gemma
+../.venv/bin/python train.py --data data_3way.jsonl --sweep --out runs_gemma3way
 ```
 
 Default hyperparameters (from `train.py`): `--max-len 256 --epochs 10
 --batch-size 64 --lr 3e-4 --val-frac 0.15 --seed 0`. Training uses a
-`WeightedRandomSampler` for balanced batches and evaluates at AUROC + best-F1
-threshold (the fair metrics given any residual label imbalance). Each preset
-writes `runs_gemma/<preset>/{model.pt, fork.onnx}` and `runs_gemma/tokenizer.json`.
+`WeightedRandomSampler` for balanced batches and evaluates accuracy + per-class
+precision/recall/F1 (3 classes). Each preset writes
+`runs_gemma3way/<preset>/{model.pt, fork.onnx}` and `runs_gemma3way/tokenizer.json`.
 
 ## 3. Saved artifacts
 
-- `data_gemma.jsonl` — the distilled examples (the canonical dataset; commit this).
+- `data_3way.jsonl` — the distilled examples (the canonical dataset; commit this).
   A copy is kept at `training/data/fork_inject_examples_gemma.jsonl` in the repo.
-- `runs_gemma/<preset>/fork.onnx` + `runs_gemma/tokenizer.json` — model + tokenizer
-  for the Rust `OrtGate`.
+- `runs_gemma3way/<preset>/fork.onnx` (+ `fork.onnx.data` for the external
+  weights) + `runs_gemma3way/tokenizer.json` — model + tokenizer for the Rust
+  `OrtGate`.
 
 ## Results
 
-| preset | params | AUROC | best-F1 acc | f1 | latency (ms) |
-|---|---|---|---|---|---|
-| micro | 4.53M | 0.747 | 0.693 | 0.671 | 0.45 |
-| tiny | 7.69M | 0.750 | 0.687 | 0.693 | 0.71 |
-| **small** | 22.46M | **0.790** | 0.713 | 0.707 | **1.66** |
-| base | 40.96M | 0.804 | 0.773 | 0.717 | 2.91 |
+| preset | params | acc | latency (ms) |
+|---|---|---|---|
+| micro | 4.5M | 0.643 | 0.46 |
+| tiny | 7.7M | 0.667 | 0.71 |
+| **small** | 22.5M | **0.700** | **1.64** |
+| base | 41.0M | 0.697 | 2.94 |
 
-Latency is batch-1 on the GB10 GPU; even `base` is ~10× faster than laya's ~33 ms.
-AUROC is the threshold-independent metric (0.5 = chance, 1.0 = perfect).
+Latency is batch-1 on the GB10 GPU; even `base` is ~10× faster than a large
+decision model. Per-class F1 for `small`: fold 0.717 / branch 0.544 / abandon
+0.777.
 
-**The knee is `small`**: 0.79 AUROC at 1.66 ms. `base` adds only 0.014 AUROC for
-~2× the latency. If latency is the hard constraint, `tiny` (0.75 AUROC / 0.71 ms)
-is a strong fallback.
-
-### What changed vs. the first (failed) attempt
-
-The first attempt used `Qwen/Qwen2.5-14B-Instruct` and produced an *unlearnable*
-dataset (798 branch / 202 fold, backwards, AUROC ~0.5). The two fixes that made
-the signal learnable:
-
-1. **Teacher** — switched to a stronger, newer model (Gemma 3 27B).
-2. **Fold-biased prompts** — `fold` is the explicit default, `branch` is rare, so
-   the teacher produced a realistic distribution instead of over-labeling branch.
+**The knee is `small`**: 0.700 acc at 1.64 ms. `base` adds nothing (0.697) for
+~1.8× the latency. If latency is the hard constraint, `tiny` (0.667 acc /
+0.71 ms) is a strong fallback.
 
 ## Reproducibility caveat
 
 Distillation samples from the teacher (`temperature 0.7`), so re-running
-`distill.py` produces a *different* dataset. The saved `data_gemma.jsonl` is the
+`distill.py` produces a *different* dataset. The saved `data_3way.jsonl` is the
 canonical, reproducible dataset: training is deterministic given it (fixed
 `--seed 0`).
 
-## Appendix: why not Qwen3.8-27B (the newer teacher we tried first)
+## Appendix: teacher and ONNX notes
 
-`Qwen/Qwen3.8-27B` (2026) is stronger on paper but unusable for this *decode-heavy*
-distillation on the DGX Spark: its hybrid architecture (48 Gated-DeltaNet
-linear-attention layers) needs Triton, which rolls back to CPU on aarch64, and
-FlashQLA (the SM121 linear-attention replacement) only covers the chunked *prefill*
-path, not the recurrent *decode* path. Both `causal-conv1d` and
-`flash-linear-attention` were built from source (six environment fixes) but the
-decode bottleneck remained, so we pivoted to a plain-transformer teacher.
+- **Teacher** — `google/gemma-3-27b-it`, a plain-transformer model that decodes
+  well on the GB10 without Triton.
+- **ONNX export** — `train.py`'s `MultiHeadAttention` uses explicit slicing
+  rather than `.chunk(3)`, because torch's exporter traces `chunk` to a `Split`
+  node with a `num_outputs` attribute ONNX Runtime rejects. If a model was
+  exported before this fix, re-export with `reexport_onnx.py` (weights unchanged,
+  graph rewritten).
