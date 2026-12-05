@@ -9,7 +9,7 @@ Two phases, both driven by the teacher:
 
 Run on the DGX Spark against a strong instruct model:
 
-    python distill.py --teacher Qwen/Qwen3.8-27B --n 3000 --output data.jsonl
+    python distill.py --teacher google/gemma-4-31B-it --n 2000 --output data.jsonl
 
 `transformers` is used for the teacher here; swap in vLLM (or any OpenAI-
 compatible endpoint) behind the `Teacher.complete` method for higher throughput.
@@ -76,24 +76,29 @@ Return a JSON array with one object per input example, in the same order. Nothin
 class Teacher:
     """Minimal wrapper around a local instruct model via `transformers`.
 
-    Override `complete` to use vLLM or an HTTP endpoint instead.
+    Uses `AutoProcessor` (works for both text-only and multimodal teachers, e.g.
+    Gemma 4) and direct `model.generate`, with SDPA attention (no Triton /
+    flash-attn — required on aarch64 hosts like the DGX Spark). Override
+    `complete` to use vLLM or an HTTP endpoint instead.
     """
 
     def __init__(self, model_id: str) -> None:
         import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer, pipeline
+        from transformers import AutoModelForCausalLM, AutoProcessor
 
-        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        model = AutoModelForCausalLM.from_pretrained(
-            model_id, dtype=torch.bfloat16
-        ).to(device)
-        self.pipe = pipeline("text-generation", model=model, tokenizer=self.tokenizer)
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.processor = AutoProcessor.from_pretrained(model_id)
+        self.model = AutoModelForCausalLM.from_pretrained(
+            model_id,
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+        ).to(self.device)
+        self.model.eval()
 
     def complete(self, prompt: str, max_new_tokens: int = 512) -> str:
         # Wrap in the chat template and pin the output format with a system
         # message (bare JSON, no reasoning), so a reasoning-capable model (e.g.
-        # Qwen3.x) doesn't burn the token budget on a leading think block.
+        # Qwen3.x / Gemma 4) doesn't burn the token budget on a think block.
         messages = [
             {
                 "role": "system",
@@ -104,21 +109,25 @@ class Teacher:
             },
             {"role": "user", "content": prompt},
         ]
-        text = self.tokenizer.apply_chat_template(
+        text = self.processor.apply_chat_template(
             messages,
             tokenize=False,
             add_generation_prompt=True,
-            enable_thinking=False,  # Qwen3.5: suppress the <think> reasoning block
+            enable_thinking=False,  # suppress the <think> reasoning block
         )
-        out = self.pipe(
-            text,
-            max_new_tokens=max_new_tokens,
-            do_sample=True,
-            temperature=0.7,
-            top_p=0.95,
-            return_full_text=False,
-        )[0]["generated_text"]
-        return out
+        inputs = self.processor(text=text, return_tensors="pt").to(self.device)
+        import torch
+
+        with torch.no_grad():
+            out_ids = self.model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=True,
+                temperature=0.7,
+                top_p=0.95,
+            )
+        input_len = inputs["input_ids"].shape[-1]
+        return self.processor.decode(out_ids[0][input_len:], skip_special_tokens=True)
 
 
 def extract_json_list(text: str):
