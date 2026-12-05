@@ -1,7 +1,6 @@
-import 'dart:typed_data';
-
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 /// The chat entry bar: centered, 70% of the horizontal space, multiline, with
 /// bottom padding, image upload, and a Brave-search toggle.
@@ -59,6 +58,23 @@ class _InputBarState extends State<InputBar> {
       _search = false;
     });
     await widget.onSend(text, images, search);
+  }
+
+  /// Plain Enter submits; Alt/Shift/Ctrl/Cmd+Enter inserts a newline.
+  KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final isEnter = event.logicalKey == LogicalKeyboardKey.enter ||
+        event.logicalKey == LogicalKeyboardKey.numpadEnter;
+    if (!isEnter) return KeyEventResult.ignored;
+    final hasModifier = HardwareKeyboard.instance.isAltPressed ||
+        HardwareKeyboard.instance.isShiftPressed ||
+        HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed;
+    if (hasModifier) {
+      return KeyEventResult.ignored; // let the TextField insert the newline
+    }
+    _send();
+    return KeyEventResult.handled;
   }
 
   @override
@@ -137,19 +153,21 @@ class _InputBarState extends State<InputBar> {
                         onPressed: () => setState(() => _search = !_search),
                       ),
                       Expanded(
-                        child: TextField(
-                          controller: _controller,
-                          enabled: !widget.busy,
-                          maxLines: null,
-                          minLines: 1,
-                          keyboardType: TextInputType.multiline,
-                          textInputAction: TextInputAction.newline,
-                          decoration: const InputDecoration(
-                            hintText: 'Message the model…',
-                            border: InputBorder.none,
-                            isDense: true,
+                        child: Focus(
+                          onKeyEvent: _handleKey,
+                          child: TextField(
+                            controller: _controller,
+                            enabled: !widget.busy,
+                            maxLines: null,
+                            minLines: 1,
+                            keyboardType: TextInputType.multiline,
+                            textInputAction: TextInputAction.newline,
+                            decoration: const InputDecoration(
+                              hintText: 'Message the model…',
+                              border: InputBorder.none,
+                              isDense: true,
+                            ),
                           ),
-                          onSubmitted: (_) => _send(),
                         ),
                       ),
                       IconButton(
