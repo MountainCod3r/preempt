@@ -76,18 +76,18 @@ Return a JSON array with one object per input example, in the same order. Nothin
 class Teacher:
     """Minimal wrapper around a local instruct model via `transformers`.
 
-    Uses `AutoProcessor` (works for both text-only and multimodal teachers, e.g.
-    Gemma 4) and direct `model.generate`, with SDPA attention (no Triton /
-    flash-attn — required on aarch64 hosts like the DGX Spark). Override
-    `complete` to use vLLM or an HTTP endpoint instead.
+    Uses `AutoTokenizer` (the text-only path — avoids the multimodal image
+    processor, which needs `torchvision`/`Pillow`) and direct `model.generate`,
+    with SDPA attention (no Triton / flash-attn — required on aarch64 hosts like
+    the DGX Spark). Override `complete` to use vLLM or an HTTP endpoint instead.
     """
 
     def __init__(self, model_id: str) -> None:
         import torch
-        from transformers import AutoModelForCausalLM, AutoProcessor
+        from transformers import AutoModelForCausalLM, AutoTokenizer
 
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.processor = AutoProcessor.from_pretrained(model_id)
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
         self.model = AutoModelForCausalLM.from_pretrained(
             model_id,
             dtype=torch.bfloat16,
@@ -109,13 +109,13 @@ class Teacher:
             },
             {"role": "user", "content": prompt},
         ]
-        text = self.processor.apply_chat_template(
+        text = self.tokenizer.apply_chat_template(
             messages,
             tokenize=False,
             add_generation_prompt=True,
             enable_thinking=False,  # suppress the <think> reasoning block
         )
-        inputs = self.processor(text=text, return_tensors="pt").to(self.device)
+        inputs = self.tokenizer(text, return_tensors="pt").to(self.device)
         import torch
 
         with torch.no_grad():
@@ -127,7 +127,7 @@ class Teacher:
                 top_p=0.95,
             )
         input_len = inputs["input_ids"].shape[-1]
-        return self.processor.decode(out_ids[0][input_len:], skip_special_tokens=True)
+        return self.tokenizer.decode(out_ids[0][input_len:], skip_special_tokens=True)
 
 
 def extract_json_list(text: str):
