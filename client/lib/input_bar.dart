@@ -21,6 +21,14 @@ class _InputBarState extends State<InputBar> {
   bool _search = false;
 
   @override
+  void initState() {
+    super.initState();
+    // Rebuild on every text change so the send button enables/disables live,
+    // rather than only when some other button triggers a rebuild.
+    _controller.addListener(() => setState(() {}));
+  }
+
+  @override
   void dispose() {
     _controller.dispose();
     super.dispose();
