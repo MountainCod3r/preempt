@@ -1,0 +1,13 @@
+{
+  "name": "opencode-preempt",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "OpenCode plugin: run models through the Preempt preemptible inference runtime.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": ["src"],
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  }
+}

@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -138,12 +138,21 @@ struct ImageUrl {
 #[derive(Deserialize)]
 #[allow(dead_code)] // temperature is accepted for API compat; generation is greedy
 struct ChatRequest {
-    /// Conversation id; conversations are created on first use.
+    /// Conversation id; conversations are created on first use. May also be
+    /// supplied via the `x-conversation-id` header (the OpenCode plugin keys it
+    /// to the session id).
     #[serde(default = "default_conversation")]
     conversation: String,
     messages: Vec<ChatMessage>,
     #[serde(default = "default_temperature")]
     temperature: f32,
+    /// Stream format: `"preempt"` (default, branch-tagged) or `"openai"`
+    /// (standard OpenAI-compatible chunks; main branch only).
+    #[serde(default = "default_format")]
+    format: String,
+    /// Accepted for OpenAI API compat (ignored; the chat endpoint always streams).
+    #[serde(default)]
+    stream: bool,
 }
 
 #[derive(Deserialize)]
@@ -166,6 +175,9 @@ fn default_max_tokens() -> usize {
 }
 fn default_temperature() -> f32 {
     0.0
+}
+fn default_format() -> String {
+    "preempt".to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -515,6 +527,7 @@ async fn chat_template() -> impl IntoResponse {
 // (interrupting any running generation); the response streams SSE chunks.
 async fn chat_completions(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<ChatRequest>,
 ) -> impl IntoResponse {
     let text = req
@@ -525,13 +538,65 @@ async fn chat_completions(
         .map(|m| m.content.text())
         .unwrap_or_default();
 
-    let rx = {
-        let mut engine = state.engine.lock().expect("engine poisoned");
-        engine.handle_message(req.conversation.clone(), text)
+    // Stable conversation id: the body field wins, else the per-session header
+    // (the OpenCode plugin sets `x-conversation-id` = session id).
+    let conversation = if req.conversation == "default" {
+        headers
+            .get("x-conversation-id")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+            .unwrap_or(req.conversation)
+    } else {
+        req.conversation.clone()
     };
 
-    // Stream until the main branch (b == 0) finishes; branches stream in
-    // parallel, tagged with their branch id.
+    // OpenAI-compatible streaming when the client asks for it (body field or
+    // the `x-preempt-format` header).
+    let openai = req.format == "openai"
+        || headers
+            .get("x-preempt-format")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s == "openai")
+            .unwrap_or(false);
+
+    let rx = {
+        let mut engine = state.engine.lock().expect("engine poisoned");
+        engine.handle_message(conversation.clone(), text)
+    };
+
+    if openai {
+        // Standard OpenAI chunk stream: main branch (b == 0) only; branches are
+        // dropped (OpenCode has no notion of a speculative side-path).
+        let mut main_done = false;
+        let stream = BroadcastStream::new(rx).map_while(move |item| {
+            if main_done {
+                return None;
+            }
+            let chunk = match item {
+                Ok(c) => c,
+                Err(_) => return None,
+            };
+            if chunk.b != 0 {
+                // Branch token: skip without emitting anything (keep streaming).
+                return Some(Ok::<Event, std::convert::Infallible>(Event::default().comment("")));
+            }
+            if chunk.done {
+                main_done = true;
+                Some(Ok::<Event, std::convert::Infallible>(
+                    Event::default().data(openai_chunk("", Some("stop"))),
+                ))
+            } else if chunk.c.is_empty() {
+                Some(Ok::<Event, std::convert::Infallible>(Event::default().comment("")))
+            } else {
+                Some(Ok::<Event, std::convert::Infallible>(
+                    Event::default().data(openai_chunk(&chunk.c, None)),
+                ))
+            }
+        });
+        return Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+    }
+
+    // Research protocol: branch-tagged chunks (main + branches in parallel).
     let mut main_done = false;
     let stream = BroadcastStream::new(rx).map_while(move |item| {
         if main_done {
@@ -618,6 +683,20 @@ fn chunk_json(content: &str) -> String {
         "object": "chat.completion.chunk",
         "model": MODEL_ID,
         "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}],
+    })
+    .to_string()
+}
+
+/// OpenAI-compatible streaming chunk; `finish_reason: "stop"` on the final delta.
+fn openai_chunk(content: &str, finish_reason: Option<&str>) -> String {
+    let fr = finish_reason
+        .map(|s| serde_json::Value::String(s.to_string()))
+        .unwrap_or(serde_json::Value::Null);
+    serde_json::json!({
+        "id": "preempt",
+        "object": "chat.completion.chunk",
+        "model": MODEL_ID,
+        "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": fr}],
     })
     .to_string()
 }

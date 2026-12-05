@@ -30,6 +30,7 @@ src/        the runtime (std-only core + candle/CUDA backends + ONNX gate)
 examples/   measure_latency, gemma_parity, gemma_serve, preempt_server
 tests/      preempt, KV fork-on-write, decision-gate, ort_gate, CUDA smoke
 client/     Flutter chat client (preemptible chat + vLLM side-by-side)
+opencode-plugin/   OpenCode plugin (preemptible provider + persistent conversations)
 training/   the fork/inject/abandon classifier (distill → train → export)
 docs/       design, scheduling, KV cache, measurements, decision gate, classifier
 Dockerfile.server   multi-stage CUDA server image
