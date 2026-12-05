@@ -263,6 +263,10 @@ pub struct GemmaBackend {
     rope_global: Option<RopeCache>,
     rope_local: Option<RopeCache>,
     pending_steer: Option<Vec<f32>>,
+    /// A deferred KV-cache truncation (set by `truncate_to`, applied on the next
+    /// `begin_token` — which runs on the engine thread, where the CUDA context
+    /// is current).
+    pending_truncate: Option<usize>,
     layer_times: Vec<Duration>,
     /// Per-chunk `lm_head` durations (interior mutability: `logits_chunk` is `&self`).
     logits_times: std::cell::RefCell<Vec<Duration>>,
@@ -305,6 +309,7 @@ impl GemmaBackend {
             rope_global: None,
             rope_local: None,
             pending_steer: None,
+            pending_truncate: None,
             layer_times: Vec::new(),
             logits_times: std::cell::RefCell::new(Vec::new()),
         }
@@ -380,6 +385,27 @@ impl Backend for GemmaBackend {
     }
 
     fn begin_token(&mut self, token: u32, pos: usize) {
+        // Apply a deferred truncation (rollback to `len`) before embedding the
+        // next token. This runs on the engine thread, so the CUDA narrow/copy is
+        // safe here.
+        if let Some(len) = self.pending_truncate.take() {
+            for layer in 0..self.cfg.n_layers {
+                if let Some(k) = self.k_cache[layer].as_ref() {
+                    if k.dim(2).unwrap() > len {
+                        self.k_cache[layer] = Some(k.narrow(2, 0, len).unwrap().contiguous().unwrap());
+                    }
+                }
+                if let Some(v) = self.v_cache[layer].as_ref() {
+                    if v.dim(2).unwrap() > len {
+                        self.v_cache[layer] = Some(v.narrow(2, 0, len).unwrap().contiguous().unwrap());
+                    }
+                }
+            }
+            self.residual = None;
+            self.rope_global = None;
+            self.rope_local = None;
+        }
+
         // Scaled embedding (Gemma 3 multiplies the input embedding by sqrt(hidden)).
         let mut e = self
             .embed
@@ -597,27 +623,17 @@ impl Backend for GemmaBackend {
             rope_global: self.rope_global.as_ref().map(clone_rope),
             rope_local: self.rope_local.as_ref().map(clone_rope),
             pending_steer: self.pending_steer.clone(),
+            pending_truncate: None,
             layer_times: Vec::new(),
             logits_times: std::cell::RefCell::new(Vec::new()),
         }
     }
 
     fn truncate_to(&mut self, len: usize) {
-        for layer in 0..self.cfg.n_layers {
-            if let Some(k) = self.k_cache[layer].as_ref() {
-                if k.dim(2).unwrap() > len {
-                    self.k_cache[layer] = Some(k.narrow(2, 0, len).unwrap().contiguous().unwrap());
-                }
-            }
-            if let Some(v) = self.v_cache[layer].as_ref() {
-                if v.dim(2).unwrap() > len {
-                    self.v_cache[layer] = Some(v.narrow(2, 0, len).unwrap().contiguous().unwrap());
-                }
-            }
-        }
-        self.residual = None;
-        self.rope_global = None;
-        self.rope_local = None;
+        // Defer the KV narrow (a CUDA copy) to the next `begin_token`, which runs
+        // on the engine thread where the CUDA context is current. `Session::truncate_to`
+        // has already truncated the sequence and reset pos/state.
+        self.pending_truncate = Some(len);
     }
 }
 
