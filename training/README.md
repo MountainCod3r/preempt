@@ -21,7 +21,9 @@ The head emits **three logits** (`fold`, `branch`, `abandon`); the serving side
 - `hf_gate_model/README.md` — the Hugging Face model card for the gate model
   (upload this alongside `fork.onnx`, `fork.onnx.data`, `model.pt`, and
   `tokenizer.json`).
-- `data/fork_inject_examples_gemma.jsonl` — the canonical distilled dataset.
+- `data/` — one distilled dataset per teacher, e.g. `data_qwen3_32b.jsonl`
+  (Qwen3-32B, Apache-2.0). The Gemma 3 27B dataset is **not** redistributable
+  (Gemma ToU) and lives only in the `gate-gemma3-27b` archive repo for reference.
 
 ## Setup (on the DGX Spark)
 

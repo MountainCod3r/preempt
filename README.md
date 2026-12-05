@@ -110,14 +110,29 @@ and [`docs/classifier-training.md`](docs/classifier-training.md).
 
 ```bash
 # on a GPU host (the DGX Spark):
-python training/distill.py --teacher google/gemma-3-27b-it --n 2000 --output data.jsonl
+python training/distill.py --teacher google/gemma-4-31B-it --n 2000 --output data.jsonl
 python training/train.py --data data.jsonl --sweep --out runs   # pick the latency/accuracy knee
 ```
 
-Trained on the DGX Spark (Gemma 3 27B teacher, 2000 examples — 890 fold / 443
-branch / 667 abandon): the `small` preset (22.5M params) hits **0.700 accuracy at
-1.64 ms** (per-class F1: fold 0.717 / branch 0.544 / abandon 0.777). The `ort`
-feature serves it via `OrtGate` (ONNX Runtime + `tokenizers`).
+### Distillation teachers compared
+
+The gate was distilled from three teachers, and the labels differ materially, so
+the three runs and their datasets are kept side by side under `training/data/`.
+`small` (22.5M params) is the accuracy/latency knee in every case.
+
+| teacher | license | labels (fold / branch / abandon) | acc | fold F1 | lat (ms) |
+|---|---|---|---|---|---|
+| Gemma 3 27B | Gemma ToU | 890 / 443 / 667 | **0.700** | **0.717** | 1.64 |
+| Qwen3-32B | Apache-2.0 | 561 / 864 / 575 | 0.593 | 0.471 | 1.62 |
+| Gemma 4 31B | Apache-2.0 | in progress | — | — | — |
+
+The Gemma 3 27B run labels best but its distilled data and weights are **not
+redistributable** (Gemma Terms of Use); they are preserved in the
+`gate-gemma3-27b` archive repo for reference only. The Apache-2.0 teachers
+(Qwen3-32B, Gemma 4) are the shareable runs — Qwen3-32B over-labels `branch`
+(864 vs 443) and its fold detection suffers, which is why Gemma 4 31B (same
+Google family, Apache-2.0) is the intended shipping teacher. The `ort` feature
+serves the gate via `OrtGate` (ONNX Runtime + `tokenizers`).
 
 ## The model server and chat client
 
