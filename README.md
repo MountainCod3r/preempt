@@ -123,17 +123,17 @@ the three runs and their datasets are kept side by side under `training/data/`.
 
 | teacher | license | labels (fold / branch / abandon) | acc | fold F1 | lat (ms) |
 |---|---|---|---|---|---|
-| Gemma 3 27B | Gemma ToU | 890 / 443 / 667 | **0.700** | **0.717** | 1.64 |
+| Gemma 3 27B | Gemma ToU | 890 / 443 / 667 | 0.700 | 0.717 | 1.64 |
 | Qwen3-32B | Apache-2.0 | 561 / 864 / 575 | 0.593 | 0.471 | 1.62 |
-| Gemma 4 31B | Apache-2.0 | in progress | — | — | — |
+| **Gemma 4 31B** | Apache-2.0 | 879 / 492 / 629 | **0.783** | **0.800** | 1.63 |
 
-The Gemma 3 27B run labels best but its distilled data and weights are **not
-redistributable** (Gemma Terms of Use); they are preserved in the
-`gate-gemma3-27b` archive repo for reference only. The Apache-2.0 teachers
-(Qwen3-32B, Gemma 4) are the shareable runs — Qwen3-32B over-labels `branch`
-(864 vs 443) and its fold detection suffers, which is why Gemma 4 31B (same
-Google family, Apache-2.0) is the intended shipping teacher. The `ort` feature
-serves the gate via `OrtGate` (ONNX Runtime + `tokenizers`).
+The Gemma 4 31B run is the **shipped** gate: Apache-2.0 (shareable), and the
+highest accuracy of the three (0.783, with the hardest class — `branch` — at
+0.755 F1). Qwen3-32B over-labels `branch` (864 vs 492) and its fold detection
+suffers; the Gemma 3 27B run is competitive but its data/weights are **not
+redistributable** (Gemma Terms of Use), so it is preserved in the
+`gate-gemma3-27b` archive repo for reference only. The `ort` feature serves the
+gate via `OrtGate` (ONNX Runtime + `tokenizers`).
 
 ## The model server and chat client
 

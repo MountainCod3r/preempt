@@ -21,9 +21,11 @@ The head emits **three logits** (`fold`, `branch`, `abandon`); the serving side
 - `hf_gate_model/README.md` — the Hugging Face model card for the gate model
   (upload this alongside `fork.onnx`, `fork.onnx.data`, `model.pt`, and
   `tokenizer.json`).
-- `data/` — one distilled dataset per teacher, e.g. `data_qwen3_32b.jsonl`
-  (Qwen3-32B, Apache-2.0). The Gemma 3 27B dataset is **not** redistributable
-  (Gemma ToU) and lives only in the `gate-gemma3-27b` archive repo for reference.
+- `data/` — one distilled dataset per teacher: `data_gemma4_31b.jsonl`
+  (Gemma 4 31B, Apache-2.0, the canonical shareable run) and
+  `data_qwen3_32b.jsonl` (Qwen3-32B, Apache-2.0). The Gemma 3 27B dataset is
+  **not** redistributable (Gemma ToU) and lives only in the `gate-gemma3-27b`
+  archive repo for reference.
 
 ## Setup (on the DGX Spark)
 
@@ -39,7 +41,7 @@ support); do not `pip install torch` over it if it already has a CUDA build.
 ## 1. Distill labels
 
 ```bash
-python distill.py --teacher google/gemma-3-27b-it --n 2000 --output data.jsonl
+python distill.py --teacher google/gemma-4-31B-it --n 2000 --output data.jsonl
 ```
 
 - A 27B teacher fits in bf16 in 128 GB; a 70B needs fp8 or 4-bit quantization.
@@ -82,15 +84,17 @@ cargo test --features ort --test ort_gate
 
 ## Results (canonical run)
 
-3-way classification, 2000 examples distilled from `google/gemma-3-27b-it`
-(890 fold / 443 branch / 667 abandon):
+3-way classification, 2000 examples distilled from `google/gemma-4-31B-it`
+(Apache-2.0; 879 fold / 492 branch / 629 abandon):
 
 | preset | params | acc | latency (ms) |
 |---|---|---|---|
-| micro | 4.5M | 0.643 | 0.46 |
-| tiny | 7.7M | 0.667 | 0.71 |
-| **small** | 22.5M | **0.700** | **1.64** |
-| base | 41.0M | 0.697 | 2.94 |
+| micro | 4.5M | 0.730 | 0.46 |
+| tiny | 7.7M | 0.753 | 0.71 |
+| **small** | 22.5M | **0.783** | **1.63** |
+| base | 41.0M | 0.793 | 2.94 |
 
-See `RUNBOOK.md` for the full replication runbook and the earlier (failed) binary
-attempt it supersedes.
+Per-class F1 for `small`: fold 0.800 / branch 0.755 / abandon 0.784.
+
+See `RUNBOOK.md` for the full replication runbook and the history of the three
+teachers (Gemma 3 27B, Qwen3-32B, Gemma 4 31B).

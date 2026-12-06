@@ -30,7 +30,7 @@ question:
 It emits three logits (`fold`, `branch`, `abandon`); the runtime takes a
 softmax→argmax and maps them to `Action::{Inject, Branch, Abandon}`. This
 **`small`** preset is the latency/accuracy knee of the size sweep: 22.5M params
-at 1.64 ms (batch-1, GB10 GPU).
+at 1.63 ms (batch-1, GB10 GPU).
 
 ## Model details
 
@@ -50,8 +50,8 @@ Input is rendered as `"{question} [SEP] {context}"`, tokenized/padded to
 ## Training data
 
 2,000 synthetic examples of an autonomous agent mid-task interrupted by new
-information, distilled from `google/gemma-3-27b-it` as the teacher. Label
-distribution: **890 fold / 443 branch / 667 abandon**.
+information, distilled from `google/gemma-4-31B-it` (Apache-2.0) as the teacher.
+Label distribution: **879 fold / 492 branch / 629 abandon**.
 
 The examples are LLM-generated and *not* human-verified or task-reward-labeled;
 they are the bootstrap dataset for the gate. The schema
@@ -71,20 +71,20 @@ Held-out val set (3 classes):
 
 | metric | value |
 |---|---|
-| **Accuracy** | **0.700** |
-| F1 — fold | 0.717 |
-| F1 — branch | 0.544 |
-| F1 — abandon | 0.777 |
-| **Latency** (batch-1, GB10 GPU) | **1.64 ms** |
+| **Accuracy** | **0.783** |
+| F1 — fold | 0.800 |
+| F1 — branch | 0.755 |
+| F1 — abandon | 0.784 |
+| **Latency** (batch-1, GB10 GPU) | **1.63 ms** |
 
 Full size sweep (accuracy vs. latency, on the GB10):
 
 | preset | params | acc | latency (ms) |
 |---|---|---|---|
-| micro | 4.5M | 0.643 | 0.46 |
-| tiny | 7.7M | 0.667 | 0.71 |
-| **small** | 22.5M | **0.700** | **1.64** |
-| base | 41.0M | 0.697 | 2.94 |
+| micro | 4.5M | 0.730 | 0.46 |
+| tiny | 7.7M | 0.753 | 0.71 |
+| **small** | 22.5M | **0.783** | **1.63** |
+| base | 41.0M | 0.793 | 2.94 |
 
 ## Intended use
 
@@ -101,8 +101,9 @@ used as one.
 
 ## Limitations
 
-- **`branch` is the weakest class** (F1 0.544) — it is the rarest and closest to
-  `fold`.
+- **`branch` has the lowest F1** (0.755) of the three classes — it is the rarest
+  and closest to `fold` — though far stronger than in earlier distillations
+  (0.544 with the Gemma 3 27B teacher).
 - **Synthetic labels**: distilled from an LLM teacher, not human-verified; there
   is no ground-truth task reward backing the decisions.
 - **English only**, trained on synthetic agent scenarios; domain shift to
@@ -112,11 +113,9 @@ used as one.
 - **Bias/representativeness**: the label distribution reflects one teacher
   model's judgment and may inherit its biases.
 
-## Licensing note
+## Licensing
 
-The model **code and architecture** are Apache-2.0, and the tokenizer
-(`bert-base-uncased`) is Apache-2.0. However, the **training labels** were
-distilled from `google/gemma-3-27b-it`, released under the **Gemma Terms of
-Use** (not Apache-2.0). Review the Gemma Terms of Use before redistributing the
-trained weights or the distilled dataset; the derived weights may be subject to
-those terms rather than Apache-2.0.
+The model **code, architecture, and training data** are Apache-2.0: the teacher
+is `google/gemma-4-31B-it` (Apache-2.0), and the tokenizer (`bert-base-uncased`)
+is Apache-2.0. The trained weights and the distilled dataset may be redistributed
+under Apache-2.0.

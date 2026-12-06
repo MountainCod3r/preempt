@@ -54,10 +54,11 @@ interruption scenarios (targeting ~55% fold / 30% branch / 15% abandon), then
 rationale is kept for eyeballing/analysis; confidence is kept as metadata (the
 training loss is hard-label cross-entropy).
 
-The current run used `google/gemma-3-27b-it` as the teacher and produced **2000
-examples — 890 fold / 443 branch / 667 abandon** (the teacher over-produced
-abandon vs. the 15% target; the balanced sampler handles the skew). The schema is
-agnostic to label source, so task-reward labels can be merged in later.
+The current (canonical, shareable) run used `google/gemma-4-31B-it` (Apache-2.0)
+as the teacher and produced **2000 examples — 879 fold / 492 branch / 629
+abandon**. The schema is agnostic to label source, so task-reward labels can be
+merged in later. (Two earlier teachers are documented in the RUNBOOK: Gemma 3
+27B, non-shareable; Qwen3-32B, shareable but weaker.)
 
 ## Training
 
@@ -76,15 +77,14 @@ agnostic to label source, so task-reward labels can be merged in later.
 
 | preset | params | acc | latency (ms) |
 |---|---|---|---|
-| micro | 4.5M | 0.643 | 0.46 |
-| tiny | 7.7M | 0.667 | 0.71 |
-| **small** | 22.5M | **0.700** | **1.64** |
-| base | 41.0M | 0.697 | 2.94 |
+| micro | 4.5M | 0.730 | 0.46 |
+| tiny | 7.7M | 0.753 | 0.71 |
+| **small** | 22.5M | **0.783** | **1.63** |
+| base | 41.0M | 0.793 | 2.94 |
 
-**The knee is `small`**: 0.700 acc at 1.64 ms. `base` is actually *slightly
-worse* (0.697) at 1.8× the latency, so accuracy has plateaued. Per-class F1 for
-`small`: fold 0.717 / branch 0.544 / abandon 0.777. (`branch` is the hardest
-class — it is the rarest and the closest to `fold`.)
+**The knee is `small`**: 0.783 acc at 1.63 ms. `base` adds only +0.010 for 1.8×
+the latency, so the accuracy is close to plateaued. Per-class F1 for `small`:
+fold 0.800 / branch 0.755 / abandon 0.784.
 
 ## Export & serving
 
