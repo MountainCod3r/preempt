@@ -1,0 +1,78 @@
+# Platonic-representation handoff
+
+A research spike on **cross-model hidden-state transfer**, motivated by the
+[Platonic Representation Hypothesis](https://arxiv.org/abs/2405.07987) (Huh et
+al., ICML 2024): representations in different models are converging, and related
+by simple (linear / scale-rotate) maps.
+
+**The idea.** A large model processes a prompt, pauses, and its hidden state is
+read. That state is scaled/rotated by a precomputed alignment map and injected
+into a smaller model, which *continues* processing — inheriting the large
+model's "ideas" while paying only the small model's forward-pass cost.
+
+## What the paper actually shows (important framing)
+
+- The paper **measures** representational alignment (via mutual k-nearest
+  neighbors / CKA), and finds it **increases with scale and performance**. It
+  does **not** use k-means, and it does not produce a transfer map itself.
+- The one place it applies a **rotation + scale + translation** map is the
+  color-cooccurrence experiment (Appendix D), via the **Kabsch–Umeyama**
+  algorithm.
+- The *general* "map one model onto another" is **model stitching** (a learned
+  affine layer), from the paper's related work (Lenc & Vedaldi 2015; Bansal et
+  al. 2021; Moschella et al. 2022).
+
+So this spike does what the paper motivates but doesn't implement: build the
+alignment map and actually hand a hidden state across models.
+
+## Plan (staged)
+
+1. **v1 — final-layer transfer (this directory).** Align the two models'
+   *final* hidden states, then test whether the mapped big-model state
+   reproduces the small model's next-token predictions. This validates the
+   core hypothesis before anything fancier.
+2. **v2 — mid-layer stitching.** Big model runs early layers, small model runs
+   late layers, with the residual mapped at the boundary (the "pause, read
+   hidden state, continue" handoff proper). Needs care around the KV cache and
+   layer correspondence.
+3. **v3 — piecewise maps via [e-means](https://arxiv.org/abs/2611.09501).**
+   Cluster the big model's hidden states (e-means, Meta FAIR 2026, a ~10×
+   faster k-means) and fit a *per-cluster* scale/rotate map, handling the case
+   where alignment is only locally linear.
+
+## Files
+
+- `maps.py` — the math (pure NumPy): `fit_linear` (least-squares affine),
+  `fit_procrustes` (Kabsch–Umeyama), `fidelity`, `next_token_agreement`.
+- `handoff.py` — the torch/transformers pipeline (v1) + CLI.
+- `test_maps.py` — unit tests for the map math (no torch needed).
+
+## Run
+
+```sh
+# validate the math (anywhere, no torch/GPU)
+python test_maps.py
+
+# v1 pipeline (GPU host, e.g. the DGX Spark once the GPU is free)
+python handoff.py \
+  --big  ~/preempt/models/gemma-3-27b-it \
+  --small ~/preempt/models/gemma-3-4b-it \
+  --prompts prompts.txt \
+  --device cuda
+```
+
+`prompts.txt` is one prompt per line (a few hundred short prompts is plenty; the
+map is a closed-form least-squares fit).
+
+## Open design questions
+
+- **Dimensional mismatch** — Gemma 3 27B (hidden 5376) → 4B (hidden 2560): the
+  linear map handles this natively; Procrustes needs a PCA projection to a
+  common rank first.
+- **Layer correspondence** — where exactly to stitch (which `L_big ↔ L_small`);
+  the paper notes this is non-trivial (pairwise alignment, take the max).
+- **KV cache** — only the current-token hidden state transfers; the small model
+  keeps a *fresh* KV, so it's "seeded with the big model's reasoning", not a
+  full context transfer.
+- **Same-size vs smaller** — same-size handoff is near-orthogonal (Procrustes);
+  cross-size is a general linear map + dimension reduction.
