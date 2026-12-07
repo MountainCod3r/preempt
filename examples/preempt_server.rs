@@ -666,6 +666,7 @@ async fn chat_completions(
                 }
                 if chunk.done {
                     let _ = tx.send(Ok(Event::default().data(openai_chunk("", Some("stop")))));
+                    let _ = tx.send(Ok(Event::default().data("[DONE]")));
                     break;
                 }
                 if chunk.c.is_empty() {
@@ -761,7 +762,14 @@ fn chunk_json(content: &str) -> String {
 }
 
 /// OpenAI-compatible streaming chunk; `finish_reason: "stop"` on the final delta.
+/// The final chunk uses an empty `delta` object (per the OpenAI spec), not a
+/// zero-length `content`.
 fn openai_chunk(content: &str, finish_reason: Option<&str>) -> String {
+    let delta = if finish_reason.is_some() {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({"content": content})
+    };
     let fr = finish_reason
         .map(|s| serde_json::Value::String(s.to_string()))
         .unwrap_or(serde_json::Value::Null);
@@ -769,7 +777,7 @@ fn openai_chunk(content: &str, finish_reason: Option<&str>) -> String {
         "id": "preempt",
         "object": "chat.completion.chunk",
         "model": MODEL_ID,
-        "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": fr}],
+        "choices": [{"index": 0, "delta": delta, "finish_reason": fr}],
     })
     .to_string()
 }
