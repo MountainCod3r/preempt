@@ -34,8 +34,6 @@ use axum::{Json, Router};
 use preempt::*;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::StreamExt;
 
 const MODEL_ID: &str = "gemma-3-27b-it";
 
@@ -649,56 +647,46 @@ async fn chat_completions(
         engine.handle_message(conversation.clone(), text)
     };
 
-    if openai {
-        // Standard OpenAI chunk stream: main branch (b == 0) only; branches are
-        // dropped (OpenCode has no notion of a speculative side-path).
-        let mut main_done = false;
-        let stream = BroadcastStream::new(rx).map_while(move |item| {
-            if main_done {
-                return None;
-            }
-            let chunk = match item {
+    // Stream the main branch: OpenAI chunks (openai) or branch-tagged chunks
+    // (research protocol). A spawned task watches the broadcast channel and drops
+    // the mpsc sender when the main branch finishes, so the SSE stream terminates
+    // cleanly (OpenCode's provider waits for the stream to close, not for a
+    // `done` flag).
+    let (tx, mrx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, axum::Error>>();
+    let mut brx = rx;
+    tokio::spawn(async move {
+        loop {
+            let chunk = match brx.recv().await {
                 Ok(c) => c,
-                Err(_) => return None,
+                Err(_) => break, // broadcast closed
             };
-            if chunk.b != 0 {
-                // Branch token: skip without emitting anything (keep streaming).
-                return Some(Ok::<Event, std::convert::Infallible>(Event::default().comment("")));
-            }
-            if chunk.done {
-                main_done = true;
-                Some(Ok::<Event, std::convert::Infallible>(
-                    Event::default().data(openai_chunk("", Some("stop"))),
-                ))
-            } else if chunk.c.is_empty() {
-                Some(Ok::<Event, std::convert::Infallible>(Event::default().comment("")))
+            if openai {
+                if chunk.b != 0 {
+                    continue; // drop branch (speculative) tokens
+                }
+                if chunk.done {
+                    let _ = tx.send(Ok(Event::default().data(openai_chunk("", Some("stop")))));
+                    break;
+                }
+                if chunk.c.is_empty() {
+                    continue;
+                }
+                let _ = tx.send(Ok(Event::default().data(openai_chunk(&chunk.c, None))));
             } else {
-                Some(Ok::<Event, std::convert::Infallible>(
-                    Event::default().data(openai_chunk(&chunk.c, None)),
-                ))
+                let done = chunk.b == 0 && chunk.done;
+                let payload = serde_json::to_string(&chunk).unwrap_or_default();
+                let _ = tx.send(Ok(Event::default().data(payload)));
+                if done {
+                    break;
+                }
             }
-        });
-        return Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
-    }
-
-    // Research protocol: branch-tagged chunks (main + branches in parallel).
-    let mut main_done = false;
-    let stream = BroadcastStream::new(rx).map_while(move |item| {
-        if main_done {
-            return None;
         }
-        let chunk = match item {
-            Ok(c) => c,
-            Err(_) => return None,
-        };
-        let payload = serde_json::to_string(&chunk).unwrap_or_default();
-        if chunk.b == 0 && chunk.done {
-            main_done = true;
-        }
-        Some(Ok::<Event, std::convert::Infallible>(Event::default().data(payload)))
+        // tx dropped here -> mrx ends -> Sse terminates
     });
 
-    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+    Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(mrx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 async fn completions(
