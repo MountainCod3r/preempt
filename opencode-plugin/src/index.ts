@@ -58,13 +58,11 @@ export default Plugin.define({
 
     // Map each OpenCode session to one persistent Preempt conversation and ask
     // the server for standard OpenAI-compatible SSE (the stock provider format).
-    await ctx.session.hook(
-      "http.request",
-      (event) => {
-        event.request.headers.set("x-conversation-id", event.sessionID)
-        event.request.headers.set("x-preempt-format", "openai")
-      },
-      { providerID: "preempt" },
-    )
+    // Fires for every model request; the extra headers are ignored by other
+    // providers' servers, so no per-provider scoping is needed.
+    await ctx.session.hook("http.request", (event) => {
+      event.request.headers.set("x-conversation-id", event.sessionID)
+      event.request.headers.set("x-preempt-format", "openai")
+    })
   },
 })
