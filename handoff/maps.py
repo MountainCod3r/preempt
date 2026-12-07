@@ -24,13 +24,16 @@ from __future__ import annotations
 import numpy as np
 
 
-def fit_linear(X: np.ndarray, Y: np.ndarray, ridge: float = 1e-6):
+def fit_linear(X: np.ndarray, Y: np.ndarray, ridge=None):
     """Least-squares affine map Y ~ X @ W.T + b.
 
     Args:
         X: [n, d_x] source states (big model).
         Y: [n, d_y] target states (small model).
-        ridge: L2 regularization on W for numerical stability.
+        ridge: L2 regularization on W. Defaults to a scale-adaptive value (the
+            mean eigenvalue of X^T X), which stabilizes the near-singular solve
+            when there are fewer samples than features (the underdetermined
+            cross-size case). Pass 0.0 for no regularization.
 
     Returns:
         (W [d_y, d_x], b [d_y]) such that apply_linear(X, W, b) ~ Y.
@@ -40,6 +43,11 @@ def fit_linear(X: np.ndarray, Y: np.ndarray, ridge: float = 1e-6):
     Xc = X - X.mean(axis=0)
     Yc = Y - Y.mean(axis=0)
     d_x = X.shape[1]
+    if ridge is None:
+        if X.shape[0] > d_x:
+            ridge = 1e-6  # over-determined: minimal regularization
+        else:
+            ridge = float(np.trace(Xc.T @ Xc) / d_x)  # under-determined: stabilize
     A = Xc.T @ Xc + ridge * np.eye(d_x)
     W = np.linalg.solve(A, Xc.T @ Yc).T  # [d_y, d_x]
     b = Y.mean(axis=0) - W @ X.mean(axis=0)

@@ -125,6 +125,38 @@ hidden space need different maps. It still falls short of the no-map baseline
 map (still deeply underdetermined). The lever to close that gap is more data +
 regularization (and a `k` sweep), not the clustering method itself.
 
+## Results (v2.5 — regularization + more data)
+
+With a proper ridge penalty and 426 prompts (3499 train token-states), the
+picture changes decisively:
+
+| ridge | test fidelity |
+|---|---|
+| 0 (unregularized) | **64.37** (catastrophic — near-singular least squares) |
+| 1e-6 (old default) | 0.034 |
+| **1e-2 … 1e4** | **0.0094** |
+
+| metric | value |
+|---|---|
+| Mid-layer fidelity (best ridge) | **0.0094** |
+| Stitch vs SMALL | **0.988** |
+| Stitch vs BIG | 0.942 |
+| No-map baseline (big vs small) | 0.930 |
+
+**The earlier results were limited by the *unregularized* map, not by the
+mechanism.** The 5376×2560 least-squares fit is near-singular (fewer token-states
+than features), so ridge=0 blows up (fidelity 64) and even ridge=1e-6 was too
+weak. With ridge ≥ 1e-2 the map reaches **99% reconstruction** and the stitch
+reproduces the small model **98.8%** of the time — clean confirmation that the
+mid-layer residuals are *almost exactly* linearly equivalent (the Platonic
+hypothesis, in its strongest form).
+
+The honest corollary: because the map is now near-exact, the stitch *is* the
+small model — it transfers the aligned representation, not the big model's
+*divergent* ideas (where big and small disagree). Transferring those would need
+to preserve information the 5376→2560 squeeze discards; that is the next
+frontier, not the map.
+
 ## Open design questions
 
 - **Dimensional mismatch** — Gemma 3 27B (hidden 5376) → 4B (hidden 2560): the

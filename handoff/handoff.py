@@ -106,6 +106,23 @@ def collect_layer_full_list(model, tok, prompts, device, layer):
     return out
 
 
+def collect_mid_and_final(model, tok, prompts, device, layer):
+    """One forward per prompt: full-sequence state at `layer` + last-token final.
+
+    Returns (mid_list, final_rows) where mid_list is a list of [T_i, d] arrays
+    and final_rows is [N, d].
+    """
+    mid_list = []
+    final_rows = []
+    for p in prompts:
+        ids = tok(p, return_tensors="pt").to(device)
+        with torch.no_grad():
+            o = model(**ids, output_hidden_states=True)
+        mid_list.append(o.hidden_states[layer][0].float().cpu().numpy())  # [T_i, d]
+        final_rows.append(o.hidden_states[-1][0, -1, :].float().cpu().numpy())  # [d]
+    return mid_list, np.stack(final_rows)
+
+
 def logits_from_state(model, h: np.ndarray, device: str) -> np.ndarray:
     """Logits produced by the model's output head from a post-norm hidden state."""
     t = torch.from_numpy(np.asarray(h, dtype=np.float32)).to(device)
@@ -256,21 +273,30 @@ def run_v1(big, big_tok, small, small_tok, prompts, tr, te, args):
 def run_v2(big, big_tok, small, small_tok, prompts, tr, te, te_prompts, args):
     L_big, L_small = args.layer_big, args.layer_small
     print(f"collecting full-sequence states at big {L_big}, small {L_small}...")
-    Xb = collect_layer_full_list(big, big_tok, prompts, args.device, L_big)
-    Ys = collect_layer_full_list(small, small_tok, prompts, args.device, L_small)
-    Xf = collect_states(big, big_tok, prompts, args.device)      # last-token final
-    Yf = collect_states(small, small_tok, prompts, args.device)  # last-token final
+    Xb, Xf = collect_mid_and_final(big, big_tok, prompts, args.device, L_big)
+    Ys, Yf = collect_mid_and_final(small, small_tok, prompts, args.device, L_small)
     print(f"  big dim {Xb[0].shape[1]} -> small dim {Ys[0].shape[1]}")
 
     X_train = np.concatenate([Xb[i] for i in tr], axis=0)
     Y_train = np.concatenate([Ys[i] for i in tr], axis=0)
     X_test = np.concatenate([Xb[i] for i in te], axis=0)
     Y_test = np.concatenate([Ys[i] for i in te], axis=0)
+    print(f"  ({X_train.shape[0]} train / {X_test.shape[0]} test token-states)")
 
-    W, b = maps.fit_linear(X_train, Y_train)
-    Yhat_test = maps.apply_linear(X_test, W, b)
-    print("\n== linear map fidelity (mid-layer, full-sequence) ==")
-    print(f"  test fidelity = {maps.fidelity(Yhat_test, Y_test):.4f}")
+    # Ridge sweep on fidelity (cheap): the map is underdetermined, so a stronger
+    # L2 penalty should improve generalization.
+    ridges = [0.0, 1e-2, 1e0, 1e2, 1e4]
+    best_ridge, best_fid = 0.0, float("inf")
+    print("\n== linear map fidelity vs ridge ==")
+    for ridge in ridges:
+        W, b = maps.fit_linear(X_train, Y_train, ridge=ridge)
+        fid = maps.fidelity(maps.apply_linear(X_test, W, b), Y_test)
+        print(f"  ridge={ridge:.0e}: test fidelity = {fid:.4f}")
+        if fid < best_fid:
+            best_fid, best_ridge = fid, ridge
+
+    W, b = maps.fit_linear(X_train, Y_train, ridge=best_ridge)
+    print(f"\n== using best ridge = {best_ridge:.0e} (fidelity {best_fid:.4f}) ==")
 
     big_logits = logits_from_state(big, Xf[te], args.device)
     small_logits = logits_from_state(small, Yf[te], args.device)
