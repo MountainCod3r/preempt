@@ -81,9 +81,30 @@ model's prediction 92% of the time: it *transfers* the signal, but slightly
 *below* the models' natural agreement, because (a) the fit is underdetermined
 (188 samples for a 5376×2560 map ≈ 13.7M params) and (b) a cross-size map is
 inherently lossy — squeezing 5376 dims into 2560 discards the big model's extra
-capacity. On the ~6% of prompts where the two models *disagree*, whether the
-map preserves the big model's (richer) prediction rather than collapsing to the
-small model's is the open question the mid-layer stitch (v2) should answer.
+capacity.
+
+## Results (v2, mid-layer stitch)
+
+Stitch big[..31] → linear map → small[17..], same corpus:
+
+| metric | value |
+|---|---|
+| **Mid-layer fidelity (full-sequence)** | **0.0338** |
+| No-map baseline (big vs small) | 0.938 |
+| Stitch vs BIG | 0.896 |
+| Stitch vs SMALL | 0.896 |
+
+**The key finding: mid-layer alignment is ~17× stronger than final-layer.**
+The mid-layer residuals are nearly *linearly equivalent* (0.034 fidelity) while
+the final-layer states are only loosely related (0.596) — the "platonic"
+shared representation lives in the middle of the network, and the input/output
+projections are the model-specific parts. The stitch is mechanically correct
+(produces sensible predictions 90% of the time), but it does not yet *add*
+value: its agreement (0.896) is slightly below the no-map baseline (0.938)
+because the imperfect map introduces ~4% residual error, and on the ~6% of
+prompts where big and small *disagree* the stitch follows neither — it emits a
+third token. v3 (e-means piecewise maps) and a per-position or regularized map
+are the levers to close that gap.
 
 ## Open design questions
 
