@@ -106,6 +106,25 @@ prompts where big and small *disagree* the stitch follows neither — it emits a
 third token. v3 (e-means piecewise maps) and a per-position or regularized map
 are the levers to close that gap.
 
+## Results (v3, e-means piecewise maps)
+
+Same stitch (big[..31] → small[17..]), but a *per-cluster* linear map: cluster
+the big model's mid-layer states with e-means (8 clusters) and fit one map per
+cluster, applied per-position at stitch time.
+
+| map | stitch vs SMALL |
+|---|---|
+| global (single linear map) | 0.896 |
+| **piecewise (8 e-means clusters)** | **0.917** |
+| no-map baseline (big vs small) | 0.938 |
+
+The piecewise map beats the global map (+2 points), confirming the cross-model
+alignment is *locally* linear rather than globally — different regions of the
+hidden space need different maps. It still falls short of the no-map baseline
+(0.938), because each per-cluster map is fit on ~200 samples for a 5376×2560
+map (still deeply underdetermined). The lever to close that gap is more data +
+regularization (and a `k` sweep), not the clustering method itself.
+
 ## Open design questions
 
 - **Dimensional mismatch** — Gemma 3 27B (hidden 5376) → 4B (hidden 2560): the

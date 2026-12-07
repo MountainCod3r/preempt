@@ -96,3 +96,43 @@ def fidelity(X_mapped: np.ndarray, Y: np.ndarray) -> float:
 def next_token_agreement(logits_a: np.ndarray, logits_b: np.ndarray) -> float:
     """Fraction of rows whose argmax (next token) matches between two logit sets."""
     return float((np.argmax(logits_a, axis=1) == np.argmax(logits_b, axis=1)).mean())
+
+
+def fit_clusters_emeans(X, k, epochs=15, batch_size=256, seed=0):
+    """Mini-batch k-means with exponential-moving-average centroid updates.
+
+    A simplified e-means (Bessa et al., 2026): the EMA mini-batch core with a
+    decaying step, plus dead-centroid re-seeding. The full e-means adds
+    scaling-law hyperparameter selection and a cosine schedule, which matter at
+    the 1e6+ sample scale, not the ~1e4 here.
+
+    Returns (centroids [k, d], assignments [n]).
+    """
+    X = np.asarray(X, dtype=np.float64)
+    n, d = X.shape
+    k = min(k, n)
+    rng = np.random.default_rng(seed)
+    centroids = X[rng.choice(n, k, replace=False)].copy()
+    sums = np.zeros((k, d))
+    counts = np.zeros(k)
+
+    for epoch in range(epochs):
+        alpha = 0.5 * (0.1 ** (epoch / max(1, epochs - 1)))  # 0.5 -> 0.05
+        perm = rng.permutation(n)
+        for start in range(0, n, batch_size):
+            b = perm[start : start + batch_size]
+            Xb = X[b]
+            d2 = ((Xb[:, None, :] - centroids[None, :, :]) ** 2).sum(2)  # [B, k]
+            a = d2.argmin(1)
+            for j in range(k):
+                m = a == j
+                if m.any():
+                    counts[j] = (1 - alpha) * counts[j] + alpha * m.sum()
+                    sums[j] = (1 - alpha) * sums[j] + alpha * Xb[m].sum(0)
+        valid = counts > 0
+        centroids[valid] = sums[valid] / counts[valid, None]
+        if (~valid).any():  # revive dead centroids
+            centroids[~valid] = X[rng.choice(n, (~valid).sum(), replace=False)]
+
+    d2 = ((X[:, None, :] - centroids[None, :, :]) ** 2).sum(2)
+    return centroids, d2.argmin(1)

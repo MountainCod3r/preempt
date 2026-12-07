@@ -168,6 +168,57 @@ def stitch_logits_all(big, small, tok, prompts, device, L_big, L_small, W, b) ->
     )
 
 
+def fit_piecewise(X, Y, assignments, k):
+    """One linear map per cluster. Degenerate clusters fall back to a global map."""
+    out = []
+    for c in range(k):
+        mask = assignments == c
+        if mask.sum() < 2:
+            out.append(maps.fit_linear(X, Y))
+        else:
+            out.append(maps.fit_linear(X[mask], Y[mask]))
+    return out
+
+
+def stitch_forward_piecewise(big, small, tok, prompt, device, L_big, L_small, cluster_maps, centroids):
+    """Mid-layer stitch with a per-position map: each token's big state is mapped
+    by its nearest cluster's map, then injected into the small model."""
+    ids = tok(prompt, return_tensors="pt").to(device)
+    with torch.no_grad():
+        big_out = big(**ids, output_hidden_states=True)
+    h_big = big_out.hidden_states[L_big]  # [1, T, d_big]
+    T = h_big.shape[1]
+
+    h_f = h_big.float()
+    ct = torch.from_numpy(centroids).float().to(device)
+    d2 = ((h_f.unsqueeze(2) - ct.unsqueeze(0).unsqueeze(0)) ** 2).sum(-1)  # [1, T, k]
+    assign = d2.argmin(-1)  # [1, T]
+
+    d_small = cluster_maps[0][0].shape[0]
+    h_small = torch.zeros(1, T, d_small, dtype=h_big.dtype, device=device)
+    for c, (Wc, bc) in enumerate(cluster_maps):
+        idx = (assign[0] == c).nonzero(as_tuple=False).flatten()
+        if len(idx):
+            h_small[0, idx, :] = apply_linear_torch(h_big[0, idx, :], Wc, bc)
+
+    def hook(module, args, output):
+        return h_small
+
+    handle = _decoder_layers(small)[L_small - 1].register_forward_hook(hook)
+    try:
+        with torch.no_grad():
+            small_out = small(**ids)
+    finally:
+        handle.remove()
+    return small_out.logits[0, -1, :].float().cpu().numpy()
+
+
+def stitch_logits_all_piecewise(big, small, tok, prompts, device, L_big, L_small, cluster_maps, centroids):
+    return np.stack(
+        [stitch_forward_piecewise(big, small, tok, p, device, L_big, L_small, cluster_maps, centroids) for p in prompts]
+    )
+
+
 def run_v1(big, big_tok, small, small_tok, prompts, tr, te, args):
     print(f"collecting final states on {len(prompts)} prompts...")
     X = collect_states(big, big_tok, prompts, args.device)
@@ -239,6 +290,43 @@ def run_v2(big, big_tok, small, small_tok, prompts, tr, te, te_prompts, args):
     print(f"  {a_small:.3f}  ({a_small*len(te):.0f}/{len(te)} prompts)")
 
 
+def run_v3(big, big_tok, small, small_tok, prompts, tr, te, te_prompts, args):
+    L_big, L_small, k = args.layer_big, args.layer_small, args.clusters
+    print(f"collecting full-sequence states at big {L_big}, small {L_small}...")
+    Xb = collect_layer_full_list(big, big_tok, prompts, args.device, L_big)
+    Ys = collect_layer_full_list(small, small_tok, prompts, args.device, L_small)
+    Xf = collect_states(big, big_tok, prompts, args.device)
+    Yf = collect_states(small, small_tok, prompts, args.device)
+    print(f"  big dim {Xb[0].shape[1]} -> small dim {Ys[0].shape[1]}")
+
+    X_train = np.concatenate([Xb[i] for i in tr], axis=0)
+    Y_train = np.concatenate([Ys[i] for i in tr], axis=0)
+
+    print(f"e-means clustering {X_train.shape[0]} train states into {k} clusters...")
+    centroids, assign = maps.fit_clusters_emeans(X_train, k, seed=args.seed)
+    cluster_maps = fit_piecewise(X_train, Y_train, assign, k)
+    print(f"  cluster sizes: {[(assign == c).sum() for c in range(k)]}")
+
+    Wg, bg = maps.fit_linear(X_train, Y_train)  # global map for reference
+
+    big_logits = logits_from_state(big, Xf[te], args.device)
+    small_logits = logits_from_state(small, Yf[te], args.device)
+    baseline = maps.next_token_agreement(big_logits, small_logits)
+    print("\n== next-token agreement (no-map baseline: big vs small) ==")
+    print(f"  {baseline:.3f}  ({baseline*len(te):.0f}/{len(te)} prompts)")
+
+    print(f"stitching {len(te)} test prompts (global + piecewise)...")
+    stitch_g = stitch_logits_all(big, small, small_tok, te_prompts, args.device, L_big, L_small, Wg, bg)
+    stitch_p = stitch_logits_all_piecewise(big, small, small_tok, te_prompts, args.device, L_big, L_small, cluster_maps, centroids)
+
+    print("\n== stitch vs SMALL (global map) ==")
+    print(f"  {maps.next_token_agreement(stitch_g, small_logits):.3f}")
+    print("== stitch vs SMALL (piecewise map) ==")
+    print(f"  {maps.next_token_agreement(stitch_p, small_logits):.3f}")
+    print("== stitch vs BIG (piecewise map) ==")
+    print(f"  {maps.next_token_agreement(stitch_p, big_logits):.3f}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Platonic-representation handoff.")
     ap.add_argument("--big", required=True, help="big model path/HF id")
@@ -248,6 +336,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--layer-big", type=int, default=None, help="v2: big stitch layer")
     ap.add_argument("--layer-small", type=int, default=None, help="v2: small stitch layer")
+    ap.add_argument("--clusters", type=int, default=None, help="v3: number of e-means clusters")
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -267,7 +356,9 @@ def main() -> None:
     tr, te = idx[:split], idx[split:]
     te_prompts = [prompts[i] for i in te]
 
-    if args.layer_big is not None and args.layer_small is not None:
+    if args.clusters is not None:
+        run_v3(big, big_tok, small, small_tok, prompts, tr, te, te_prompts, args)
+    elif args.layer_big is not None and args.layer_small is not None:
         run_v2(big, big_tok, small, small_tok, prompts, tr, te, te_prompts, args)
     else:
         run_v1(big, big_tok, small, small_tok, prompts, tr, te, args)
