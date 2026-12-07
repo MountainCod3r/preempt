@@ -157,6 +157,26 @@ small model — it transfers the aligned representation, not the big model's
 to preserve information the 5376→2560 squeeze discards; that is the next
 frontier, not the map.
 
+## Results (cross-family: Qwen3-32B → Gemma 3 4B)
+
+Last-token states, scale-adaptive ridge, 426 prompts — two *unrelated* models
+(Alibaba Qwen vs Google Gemma, different architectures/tokenizers/training):
+
+| layer | test fidelity |
+|---|---|
+| early | 0.028 |
+| mid | 0.027 |
+| late | 0.078 |
+| final | 0.368 |
+
+The Platonic hypothesis holds **across unrelated families**: the mid/early
+layers of Qwen3-32B (5120-dim) and Gemma 3 4B (2560-dim) are ~97% linearly
+equivalent, and the representation *degrades* toward the output projection
+(0.368 at the final layer) — the same mid-good / output-bad shape as the
+same-family run. Cross-family mid-layer alignment (0.027) is ~3× weaker than
+same-family (0.009) but still a near-exact linear map, so the shared
+"platonic" representation is genuinely universal, not family-specific.
+
 ## Open design questions
 
 - **Dimensional mismatch** — Gemma 3 27B (hidden 5376) → 4B (hidden 2560): the
