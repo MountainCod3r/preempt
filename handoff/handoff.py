@@ -132,8 +132,17 @@ def main() -> None:
 
     # --- next-token agreement: does the mapped big state reproduce the small
     #     model's own prediction? ---
-    small_logits = logits_from_state(small, Y[te], args.device)       # ground truth
-    handoff_logits = logits_from_state(small, Yhat_te, args.device)   # mapped big state
+    small_logits = logits_from_state(small, Y[te], args.device)  # small's own logits
+    big_logits = logits_from_state(big, X[te], args.device)      # big's own logits
+
+    # Baseline: how much do the two models *already* agree at the output level,
+    # with no map? (Tells us how much the map actually adds.)
+    baseline = maps.next_token_agreement(big_logits, small_logits)
+    print("\n== next-token agreement (no-map baseline: big vs small) ==")
+    print(f"  {baseline:.3f}  ({baseline*len(te):.0f}/{len(te)} prompts)")
+
+    # Handoff: mapped big state -> small model's output head.
+    handoff_logits = logits_from_state(small, Yhat_te, args.device)
     agree = maps.next_token_agreement(handoff_logits, small_logits)
     print("\n== next-token agreement (handoff vs small model) ==")
     print(f"  {agree:.3f}  ({agree*len(te):.0f}/{len(te)} prompts)")

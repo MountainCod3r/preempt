@@ -64,6 +64,27 @@ python handoff.py \
 `prompts.txt` is one prompt per line (a few hundred short prompts is plenty; the
 map is a closed-form least-squares fit).
 
+## Results (v1, final-layer linear map)
+
+Gemma 3 27B → 4B, 236 prompts (188 train / 48 test), GB10 GPU:
+
+| metric | value |
+|---|---|
+| Linear-map fidelity (test) | 0.596 |
+| **No-map baseline** (big vs small next-token) | **0.938** |
+| **Handoff** (mapped big → small next-token) | **0.917** |
+
+**Interpretation.** The 27B and 4B models already predict the *same next token*
+94% of the time with no map at all — a direct confirmation of representational
+convergence at the output level. The crude linear map reproduces the small
+model's prediction 92% of the time: it *transfers* the signal, but slightly
+*below* the models' natural agreement, because (a) the fit is underdetermined
+(188 samples for a 5376×2560 map ≈ 13.7M params) and (b) a cross-size map is
+inherently lossy — squeezing 5376 dims into 2560 discards the big model's extra
+capacity. On the ~6% of prompts where the two models *disagree*, whether the
+map preserves the big model's (richer) prediction rather than collapsing to the
+small model's is the open question the mid-layer stitch (v2) should answer.
+
 ## Open design questions
 
 - **Dimensional mismatch** — Gemma 3 27B (hidden 5376) → 4B (hidden 2560): the
