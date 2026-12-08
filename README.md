@@ -135,6 +135,11 @@ redistributable** (Gemma Terms of Use), so it is preserved in the
 `gate-gemma3-27b` archive repo for reference only. The `ort` feature serves the
 gate via `OrtGate` (ONNX Runtime + `tokenizers`).
 
+The shipped gate is published on Hugging Face at
+[`mountaincod3r/preempt-decision-gate`](https://huggingface.co/mountaincod3r/preempt-decision-gate) —
+`fork.onnx` + `tokenizer.json` load directly through `OrtGate`; the model card
+there covers architecture, training data, and evaluation.
+
 ## The model server and chat client
 
 `examples/preempt_server.rs` (feature `server`) exposes an OpenAI-compatible
