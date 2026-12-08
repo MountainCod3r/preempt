@@ -38,7 +38,7 @@ serde = { version = "1", features = ["derive"], optional = true }
 default = []
 candle = ["dep:candle-core"]
 # CUDA backend: `CandleBackend::cuda(cfg, ordinal)`. Requires a CUDA toolchain
-# (nvcc) at build time and a GPU at run time. Validate on a GPU host.
+# (nvcc) at build time and a GPU at run time. Validated on the NVIDIA GB10 (DGX Spark).
 cuda = ["candle", "candle-core/cuda"]
 # ONNX Runtime gate: `OrtGate` loads the trained classifier (fork.onnx +
 # tokenizer.json) behind the `Gate` trait.

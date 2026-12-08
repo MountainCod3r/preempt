@@ -334,8 +334,8 @@ the `lm_head`.
 7. **Tile the `lm_head`** — done: chunked logits (`logits_chunks`/`logits_chunk`)
    with poll points inside the matmul; cuts worst-case poll interval ~3×
    (`docs/measurements.md#item-7-tiling-the-lm_head`).
-8. **CUDA backend (sketch)** — `CandleBackend::cuda(cfg, ordinal)` + the `cuda`
-   feature + `Dockerfile.cuda` + a gated test. Code is written; build/runtime
-   validation is deferred to a GPU host.
+8. **CUDA backend** — `CandleBackend::cuda(cfg, ordinal)` + the `cuda` feature +
+   `Dockerfile.cuda` + a gated test. Validated on the NVIDIA GB10 (DGX Spark) via
+   `GemmaBackend::from_safetensors_cuda` (~4.1 ms/layer, `docs/measurements.md`).
 9. *(future)* Tile the layer GEMMs for sub-layer preemption, and pipeline CUDA
    layers with streams/events instead of per-layer `synchronize()`.
